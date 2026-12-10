@@ -1,0 +1,2688 @@
+openapi: 3.1.0
+info:
+  title: DPGame API
+  description: >-
+    Backend API for the wholesale digital goods platform. Provides endpoints for
+    store browsing, purchasing digital products, balance top-ups, and Steam
+    wallet replenishment.
+
+
+    **Technical support** (API & integration):
+    [@dpgame_tech](https://t.me/dpgame_tech)
+
+
+    **Manager** (positions, stock availability, commission):
+    [@DPGame_Shop](https://t.me/DPGame_Shop)
+  contact:
+    name: Technical Support
+    url: https://t.me/dpgame_tech
+  version: 1.0.0
+paths:
+  /api/profile/me:
+    get:
+      tags:
+        - Profile
+      summary: Get current user
+      description: Returns the authenticated user's profile including balance,
+        reseller status, and current tier with monthly turnover progress toward
+        the next tier.
+      operationId: get_me_api_profile_me_get
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetMeResponse"
+      security:
+        - APIKeyHeader: []
+  /api/payments/methods:
+    get:
+      tags:
+        - Payments
+      summary: Get payment methods
+      description: Returns the list of available deposit methods with their wallet
+        addresses or account IDs.
+      operationId: get_payment_methods_api_payments_methods_get
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetPaymentMethodsResponse"
+      security:
+        - APIKeyHeader: []
+  /api/payments/all:
+    get:
+      tags:
+        - Payments
+      summary: List payments
+      description: Returns a paginated list of the current user's payment history.
+        Supports search by payment ID or reference.
+      operationId: get_payments_api_payments_all_get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 25
+            title: Limit
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            title: Offset
+        - name: search
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - type: string
+              - type: "null"
+            title: Search
+        - name: search_by
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - enum:
+                  - id
+                  - reference
+                type: string
+              - type: "null"
+            title: Search By
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaymentsSuccessResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/store/categories:
+    get:
+      tags:
+        - Store
+      summary: List categories
+      description: "Returns the list of store categories. When `parent_category_id` is
+        omitted, returns root categories with enriched data: stock status,
+        subcategory count, favorites flag, search/type/stock filters, and
+        pagination."
+      operationId: get_categories_api_store_categories_get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: parent_category_id
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - type: integer
+              - type: "null"
+            title: Parent Category Id
+        - name: q
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - type: string
+              - type: "null"
+            title: Q
+        - name: category_type
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/CategoryType"
+              - type: "null"
+            title: Category Type
+        - name: in_stock_only
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+            title: In Stock Only
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+            title: Limit
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            title: Offset
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategoriesSuccessResponse"
+        "404":
+          description: Parent category not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategoriesParentNotFoundResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/store/positions:
+    get:
+      tags:
+        - Store
+      summary: List positions
+      description: Returns all visible positions in a given category with prices
+        adjusted for the current user's markup.
+      operationId: get_positions_api_store_positions_get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: category_id
+          in: query
+          required: true
+          schema:
+            type: integer
+            title: Category Id
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PositionsSuccessResponse"
+        "404":
+          description: Category not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CategoryNotFoundResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/store/catalog:
+    get:
+      tags:
+        - Store
+      summary: Search the catalog
+      description: Cross-category catalog browse with search and filters. Hidden
+        positions and the Steam replenishment category are excluded. Prices
+        include the user's effective markup. When sorting by price, the ordering
+        is on raw cost_price; per-position reseller markup may shift the visible
+        order slightly.
+      operationId: get_catalog_api_store_catalog_get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - type: string
+              - type: "null"
+            title: Q
+        - name: category_type
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/CategoryType"
+              - type: "null"
+            title: Category Type
+        - name: in_stock_only
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+            title: In Stock Only
+        - name: sort
+          in: query
+          required: false
+          schema:
+            enum:
+              - newest
+              - name_asc
+              - name_desc
+              - price_asc
+              - price_desc
+            type: string
+            default: newest
+            title: Sort
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 25
+            title: Limit
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            title: Offset
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CatalogSuccessResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/store/positions/{position_id}:
+    get:
+      tags:
+        - Store
+      summary: Get position
+      description: Returns details of a single position including available stock
+        count and price with user markup.
+      operationId: get_position_api_store_positions__position_id__get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: position_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            title: Position Id
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PositionResponse"
+        "404":
+          description: Position not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PositionNotFoundResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/store/positions/purchase:
+    post:
+      tags:
+        - Store
+      summary: Purchase position
+      description: >-
+        Purchases a position, deducting the total cost from the user's balance.
+
+
+        **Auto-delivery positions** (`fulfillment_type=auto`): returns the
+        delivered product codes in `purchase.products` immediately.
+
+
+        Some auto positions are sourced from an external supplier on demand: the
+        response then carries `order_id` with an empty `purchase.products`, and
+        the order stays `processing` until the code arrives. Poll `GET
+        /orders/{order_id}` for the codes (they appear on the order items once
+        delivered); if the supplier cannot deliver, the order becomes `failed`
+        and the balance is refunded.
+
+
+        **Operator-fulfilled positions** (`fulfillment_type=operator`, e.g.
+        in-game top-ups): buy one at a time (`quantity=1`) and pass the buyer
+        inputs the position declares in `required_fields` (e.g. the account
+        email) as `fields`. No codes are returned; instead the response carries
+        `order_id` and an initial `fulfillment` block. Track the order with `GET
+        /orders/{order_id}`: when its `fulfillment_status` becomes
+        `awaiting_code`, submit the one-time login code via `POST
+        /orders/{order_id}/code`. On completion the order exposes the
+        proof-screenshot URLs.
+
+
+        You may also pass an optional `login_code` with a code the buyer already
+        has: the operator then fulfils the order without requesting a code (the
+        task goes straight to `code_submitted` when claimed). If it turns out
+        wrong, the operator can still re-request a fresh code via the normal
+        `awaiting_code` flow.
+      operationId: purchase_position_api_store_positions_purchase_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PositionPurchaseRequest"
+        required: true
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PositionPurchaseResponse"
+        "400":
+          description: Insufficient products, invalid buyer fields, or quantity>1 for an
+            operator position
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InsufficientProductsResponse"
+        "403":
+          description: Insufficient balance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InsufficientBalanceResponse"
+        "404":
+          description: Position not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PositionNotFoundResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+      security:
+        - APIKeyHeader: []
+  /api/store/purchases:
+    get:
+      tags:
+        - Store
+      summary: List purchases
+      description: Returns a paginated list of the current user's purchase history.
+        Supports search by purchase ID, position name, or product code.
+      operationId: get_purchases_api_store_purchases_get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 25
+            title: Limit
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            title: Offset
+        - name: search
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - type: string
+              - type: "null"
+            title: Search
+        - name: search_by
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - enum:
+                  - id
+                  - position
+                  - products
+                type: string
+              - type: "null"
+            title: Search By
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PurchasesSuccessResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/store/purchases/{purchase_id}:
+    get:
+      tags:
+        - Store
+      summary: Get purchase
+      description: Returns details of a specific purchase including the list of
+        delivered product codes.
+      operationId: get_purchase_api_store_purchases__purchase_id__get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: purchase_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            title: Purchase Id
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PurchaseSuccessResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/topup/all:
+    get:
+      tags:
+        - TopUp
+      summary: List top-ups
+      description: Returns a paginated list of the current user's top-up requests.
+        Supports search by top-up ID.
+      operationId: get_topups_api_topup_all_get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 25
+            title: Limit
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            title: Offset
+        - name: search
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - type: string
+              - type: "null"
+            title: Search
+        - name: search_by
+          in: query
+          required: false
+          schema:
+            anyOf:
+              - const: id
+                type: string
+              - type: "null"
+            title: Search By
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopUpsSuccessResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/topup/create:
+    post:
+      tags:
+        - TopUp
+      summary: Create top-up request
+      description: Creates a new pending top-up request for the specified payment
+        service and amount. Minimum amount is 10. Use the returned top-up
+        details to send the exact amount to the displayed address.
+      operationId: create_topup_api_topup_create_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TopUpCreateRequest"
+        required: true
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopUpCreateSuccessResponse"
+        "400":
+          description: Invalid top-up amount
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvalidTopUpAmountResponse"
+        "409":
+          description: Active top-up request exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ActiveTopUpExistsResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+      security:
+        - APIKeyHeader: []
+  /api/topup/{topup_id}:
+    get:
+      tags:
+        - TopUp
+      summary: Get top-up
+      description: Returns details of a specific top-up request belonging to the
+        current user.
+      operationId: get_topup_api_topup__topup_id__get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: topup_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            title: Topup Id
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetTopUpResponse"
+        "404":
+          description: Top-up not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopUpNotFoundResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/topup/{topup_id}/cancel:
+    post:
+      tags:
+        - TopUp
+      summary: Cancel top-up
+      description: Cancels a pending top-up request. Only requests with status PENDING
+        can be cancelled.
+      operationId: cancel_topup_api_topup__topup_id__cancel_post
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: topup_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            title: Topup Id
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopUpCancelSuccessResponse"
+        "404":
+          description: Top-up not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopUpNotFoundResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/steam/catalog:
+    get:
+      tags:
+        - Steam
+      summary: Get Steam catalog info
+      description: Returns Steam wallet top-up product metadata and available regions
+        with current exchange rates.
+      operationId: get_steam_catalog_api_steam_catalog_get
+      responses:
+        "200":
+          description: Catalog retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SteamCatalogResponse"
+        "500":
+          description: Error fetching catalog
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SteamCatalogError"
+      security:
+        - APIKeyHeader: []
+  /api/steam/replenishment/check:
+    post:
+      tags:
+        - Steam
+      summary: Check replenishment
+      description: Validates the Steam login and amount, then creates a pending
+        replenishment order. Returns the order ID and final price to confirm
+        before payment.
+      operationId: check_replenishment_api_steam_replenishment_check_post
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: login
+          in: query
+          required: true
+          schema:
+            type: string
+            title: Login
+        - name: amount
+          in: query
+          required: true
+          schema:
+            type: number
+            title: Amount
+      responses:
+        "200":
+          description: Replenishment check successful
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReplenishmentOrderCheckResponse"
+        "404":
+          description: Invalid amount
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvalidAmountError"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+        "500":
+          description: Error checking replenishment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckReplenishmentError"
+  /api/steam/replenishment/pay:
+    post:
+      tags:
+        - Steam
+      summary: Pay replenishment
+      description: Executes payment for a previously checked replenishment order.
+        Deducts the price from the user's balance and submits the top-up to the
+        Steam provider.
+      operationId: pay_replenishment_api_steam_replenishment_pay_post
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: order_id
+          in: query
+          required: true
+          schema:
+            type: string
+            title: Order Id
+      responses:
+        "200":
+          description: Payment successful
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayReplenishmentSuccess"
+        "400":
+          description: Order already paid / insufficient balance / invalid amount
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderAlreadyPaidError"
+        "404":
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderNotFoundError"
+        "409":
+          description: Price changed, create a new order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvalidAmountError"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+        "500":
+          description: Error processing payment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PayReplenishmentError"
+        "503":
+          description: Steam top-up payment disabled in this environment
+  /api/orders/{order_id}:
+    get:
+      tags:
+        - Orders
+      summary: Get order
+      description: Returns a specific order. For auto-delivery orders this includes
+        the delivered product codes. For operator-fulfilled orders (see `POST
+        /store/positions/purchase`), poll this endpoint to track
+        `fulfillment_status` (`queued` → `in_progress` → `awaiting_code` →
+        `code_submitted` → `completed`/`cancelled`); when the status is
+        `awaiting_code`, submit the one-time login code via `POST
+        /orders/{order_id}/code`. On completion, `fulfillment.proofs` holds the
+        proof-screenshot URLs.
+      operationId: get_order_api_orders__order_id__get
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: order_id
+          in: path
+          required: true
+          schema:
+            type: string
+            title: Order Id
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderResponse"
+        "404":
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CartErrorResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+  /api/orders/{order_id}/code:
+    post:
+      tags:
+        - Orders
+      summary: Submit one-time login code
+      description: "For operator-fulfilled orders: submits the one-time login code the
+        operator requested. Allowed only while the order is in the
+        'awaiting_code' state."
+      operationId: submit_order_code_api_orders__order_id__code_post
+      security:
+        - APIKeyHeader: []
+      parameters:
+        - name: order_id
+          in: path
+          required: true
+          schema:
+            type: string
+            title: Order Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmitCodeRequest"
+      responses:
+        "200":
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmitCodeResponse"
+        "400":
+          description: Code is not expected in the current state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CartErrorResponse"
+        "404":
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CartErrorResponse"
+        "422":
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HTTPValidationError"
+components:
+  schemas:
+    ActiveTopUpExistsResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Detail message explaining the failure reason
+          default: An active top-up request already exists
+        code:
+          type: string
+          title: Code
+          description: Machine-readable error code
+          default: topup_active_exists
+      type: object
+      title: ActiveTopUpExistsResponse
+    CartErrorResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Error message
+        code:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Code
+          description: Machine-readable error code
+      type: object
+      required:
+        - detail
+      title: CartErrorResponse
+    CatalogPosition:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Unique identifier for the position
+        name:
+          type: string
+          title: Name
+          description: Name of the position
+        price:
+          type: number
+          title: Price
+          description: Price of the position
+        category_id:
+          type: integer
+          title: Category Id
+          description: ID of the category this position belongs to
+        region:
+          anyOf:
+            - $ref: "#/components/schemas/RegionInfo"
+            - type: "null"
+          description: Region this position is intended for
+        fulfillment_type:
+          type: string
+          title: Fulfillment Type
+          description: "Delivery method: 'auto' (instant codes) or 'operator' (fulfilled
+            by a human operator)"
+          default: auto
+        required_fields:
+          anyOf:
+            - items:
+                $ref: "#/components/schemas/RequiredFieldSpec"
+              type: array
+            - type: "null"
+          title: Required Fields
+          description: "For operator positions: inputs the buyer must provide at purchase"
+        stock_source:
+          type: string
+          title: Stock Source
+          description: "Code source for auto positions: 'manual' (uploaded codes),
+            'external_on_demand' (bought per order), or 'external_stock'
+            (supplier-restocked local pool)"
+          default: manual
+        available_quantity:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Available Quantity
+          description: "On-demand: units buyable now (min of supplier stock and what the
+            gateway balance affords)"
+        denomination:
+          anyOf:
+            - additionalProperties: true
+              type: object
+            - type: "null"
+          title: Denomination
+          description: "Variable-denomination info for OPEN on-demand positions: {open,
+            min, max, step, decimals}. Buyer picks a face value; the unit price
+            (`price`) is per 1 unit of face value. null for fixed products."
+        is_offline:
+          type: boolean
+          title: Is Offline
+          description: "Switched off by its operator (or an admin): still listed, but
+            reads as out of stock and purchases are refused until it is switched
+            back on"
+          default: false
+        products_available:
+          type: integer
+          title: Products Available
+          description: Number of products available for this position
+        category:
+          $ref: "#/components/schemas/Category"
+          description: Category the position belongs to
+        always_in_stock:
+          type: boolean
+          title: Always In Stock
+          description: "Buyable regardless of local stock count: operator positions, and
+            on-demand positions whose supplier gateway is funded."
+          readOnly: true
+      type: object
+      required:
+        - id
+        - name
+        - price
+        - category_id
+        - products_available
+        - category
+        - always_in_stock
+      title: CatalogPosition
+    CatalogSuccessResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        positions:
+          items:
+            $ref: "#/components/schemas/CatalogPosition"
+          type: array
+          title: Positions
+          description: Catalog page of positions matching the filters
+        total:
+          type: integer
+          title: Total
+          description: Total number of positions matching the filters
+      type: object
+      required:
+        - positions
+        - total
+      title: CatalogSuccessResponse
+    CategoriesParentNotFoundResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Parent category not found
+      type: object
+      title: CategoriesParentNotFoundResponse
+    CategoriesSuccessResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        categories:
+          items:
+            $ref: "#/components/schemas/Category"
+          type: array
+          title: Categories
+          description: List of categories in the store
+        parent_category:
+          anyOf:
+            - $ref: "#/components/schemas/Category"
+            - type: "null"
+          description: Parent category
+        total:
+          type: integer
+          title: Total
+          description: Total number of categories matching filters
+          default: 0
+        type_counts:
+          anyOf:
+            - additionalProperties:
+                type: integer
+              type: object
+            - type: "null"
+          title: Type Counts
+          description: Root-category counts per category type (unfiltered). Present only
+            in root catalog mode so clients can render type tabs without issuing
+            one request per type.
+      type: object
+      required:
+        - categories
+        - parent_category
+      title: CategoriesSuccessResponse
+    Category:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Unique identifier for the category
+        name:
+          type: string
+          title: Name
+          description: Name of the category
+        image:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Image
+          description: Image URL of the category
+        type:
+          $ref: "#/components/schemas/CategoryType"
+          description: Type of products in the category
+          default: other
+        parent_category_id:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Parent Category Id
+          description: ID of the parent category
+        parent_category_name:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Parent Category Name
+          description: Name of the parent category
+        positions_count:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Positions Count
+          description: Number of positions in the category
+        subcategories_count:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Subcategories Count
+          description: Number of subcategories
+        stock_status:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Stock Status
+          description: "Stock status: in | low | none"
+        is_favorited:
+          type: boolean
+          title: Is Favorited
+          description: Whether the current user has favorited this category
+          default: false
+        is_steam_category:
+          type: boolean
+          title: Is Steam Category
+          description: Whether this is a Steam top-up category
+          default: false
+      type: object
+      required:
+        - id
+        - name
+      title: Category
+    CategoryNotFoundResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Category not found
+      type: object
+      title: CategoryNotFoundResponse
+    CategoryType:
+      type: string
+      enum:
+        - games
+        - subscription
+        - gift_card
+        - top_up
+        - other
+      title: CategoryType
+    CategoryWithInstruction:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Unique identifier for the category
+        name:
+          type: string
+          title: Name
+          description: Name of the category
+        image:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Image
+          description: Image URL of the category
+        type:
+          $ref: "#/components/schemas/CategoryType"
+          description: Type of products in the category
+          default: other
+        parent_category_id:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Parent Category Id
+          description: ID of the parent category
+        parent_category_name:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Parent Category Name
+          description: Name of the parent category
+        positions_count:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Positions Count
+          description: Number of positions in the category
+        subcategories_count:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Subcategories Count
+          description: Number of subcategories
+        stock_status:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Stock Status
+          description: "Stock status: in | low | none"
+        is_favorited:
+          type: boolean
+          title: Is Favorited
+          description: Whether the current user has favorited this category
+          default: false
+        is_steam_category:
+          type: boolean
+          title: Is Steam Category
+          description: Whether this is a Steam top-up category
+          default: false
+        instruction_ru:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Instruction Ru
+          description: Category instruction (Russian)
+        instruction_en:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Instruction En
+          description: Category instruction (English)
+        avg_fulfillment_seconds:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Avg Fulfillment Seconds
+          description: "For operator (manually-fulfilled) categories: average
+            claim→completion time in seconds over recent completed tasks. null
+            for auto categories or when nothing has been completed yet."
+      type: object
+      required:
+        - id
+        - name
+      title: CategoryWithInstruction
+    CheckReplenishmentError:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the check was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Error checking replenishment
+      type: object
+      title: CheckReplenishmentError
+    GetMeResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        user:
+          $ref: "#/components/schemas/UserDetails"
+          description: Current user's details
+        tier_status:
+          $ref: "#/components/schemas/TierProgress"
+          description: Current tier, monthly turnover and progress toward the next tier
+      type: object
+      required:
+        - user
+        - tier_status
+      title: GetMeResponse
+    GetPaymentMethodsResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        payment_methods:
+          items:
+            $ref: "#/components/schemas/PaymentMethod"
+          type: array
+          title: Payment Methods
+          description: List of available payment methods
+      type: object
+      required:
+        - payment_methods
+      title: GetPaymentMethodsResponse
+    GetTopUpResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        topup:
+          $ref: "#/components/schemas/TopUp"
+          description: Details of the requested top-up
+      type: object
+      required:
+        - topup
+      title: GetTopUpResponse
+    HTTPValidationError:
+      properties:
+        detail:
+          items:
+            $ref: "#/components/schemas/ValidationError"
+          type: array
+          title: Detail
+      type: object
+      title: HTTPValidationError
+    InsufficientBalanceResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Insufficient balance
+        code:
+          type: string
+          title: Code
+          description: Machine-readable error code
+          default: insufficient_balance
+      type: object
+      title: InsufficientBalanceResponse
+    InsufficientProductsResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Insufficient products available
+        code:
+          type: string
+          title: Code
+          description: Machine-readable error code
+          default: insufficient_products
+      type: object
+      title: InsufficientProductsResponse
+    InvalidAmountError:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the payment was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Invalid amount
+        code:
+          type: string
+          title: Code
+          description: Machine-readable error code
+          default: steam_invalid_amount
+      type: object
+      title: InvalidAmountError
+    InvalidTopUpAmountResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Detail message explaining the failure reason
+          default: Invalid top-up amount
+        code:
+          type: string
+          title: Code
+          description: Machine-readable error code
+          default: topup_invalid_amount
+        min_amount:
+          type: integer
+          title: Min Amount
+          description: Minimum allowed top-up amount
+      type: object
+      required:
+        - min_amount
+      title: InvalidTopUpAmountResponse
+    OrderAlreadyPaidError:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the payment was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Order already paid
+      type: object
+      title: OrderAlreadyPaidError
+    OrderFulfillmentInfo:
+      properties:
+        task_id:
+          type: string
+          title: Task Id
+        status:
+          type: string
+          title: Status
+          description: queued | in_progress | awaiting_code | code_submitted | completed |
+            cancelled
+        fields:
+          additionalProperties:
+            type: string
+          type: object
+          title: Fields
+          description: Values the buyer entered at purchase
+        code_requested_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          title: Code Requested At
+        code_expires_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          title: Code Expires At
+          description: Deadline to submit the one-time code
+        code_submitted_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          title: Code Submitted At
+        previous_code_rejected:
+          type: boolean
+          title: Previous Code Rejected
+          description: True while awaiting_code when the operator re-requested the code
+            because a previously submitted code didn't work — a new code is
+            needed.
+          default: false
+        completed_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          title: Completed At
+        cancel_reason:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Cancel Reason
+        cancelled_by_timeout:
+          type: boolean
+          title: Cancelled By Timeout
+          default: false
+        proofs:
+          items:
+            type: string
+          type: array
+          title: Proofs
+          description: Proof screenshot URLs (present when completed)
+      type: object
+      required:
+        - task_id
+        - status
+      title: OrderFulfillmentInfo
+      description: Operator-fulfilment state attached to an order (customer/API view).
+    OrderItemResult:
+      properties:
+        position_id:
+          type: integer
+          title: Position Id
+        position_name:
+          type: string
+          title: Position Name
+        category_name:
+          type: string
+          title: Category Name
+        category_image:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Category Image
+        region:
+          anyOf:
+            - $ref: "#/components/schemas/RegionInfo"
+            - type: "null"
+        quantity:
+          type: integer
+          title: Quantity
+        unit_price:
+          type: number
+          title: Unit Price
+          description: Price paid per single unit
+          default: 0
+        status:
+          type: string
+          title: Status
+          description: "'completed' or 'failed'"
+        products:
+          items:
+            type: string
+          type: array
+          title: Products
+          description: Delivered product codes
+      type: object
+      required:
+        - position_id
+        - position_name
+        - category_name
+        - quantity
+        - status
+      title: OrderItemResult
+    OrderNotFoundError:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the payment was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Order not found
+      type: object
+      title: OrderNotFoundError
+    OrderResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          default: true
+        order_id:
+          type: string
+          title: Order Id
+        status:
+          type: string
+          title: Status
+        items:
+          items:
+            $ref: "#/components/schemas/OrderItemResult"
+          type: array
+          title: Items
+        total_price:
+          type: number
+          title: Total Price
+        balance_before:
+          anyOf:
+            - type: number
+            - type: "null"
+          title: Balance Before
+          description: User balance before this order
+        balance_after:
+          anyOf:
+            - type: number
+            - type: "null"
+          title: Balance After
+          description: User balance after this order
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+        is_steam:
+          type: boolean
+          title: Is Steam
+          description: Whether this order is a Steam wallet replenishment
+          default: false
+        steam_login:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Steam Login
+          description: Steam login for replenishment orders
+        steam_credited:
+          anyOf:
+            - type: number
+            - type: "null"
+          title: Steam Credited
+          description: USD amount credited to the Steam wallet
+        fulfillment_status:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Fulfillment Status
+          description: "For operator-fulfilled orders: queued | in_progress |
+            awaiting_code | code_submitted | completed | cancelled"
+        account_email:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Account Email
+          description: "For operator-fulfilled orders: the account identifier the buyer
+            entered at purchase (the account email the goods were ordered for).
+            Shown in place of the item count in compact order lists."
+        fulfillment:
+          anyOf:
+            - $ref: "#/components/schemas/OrderFulfillmentInfo"
+            - type: "null"
+          description: Operator-fulfilment details (order detail endpoint only)
+      type: object
+      required:
+        - order_id
+        - status
+        - items
+        - total_price
+        - created_at
+      title: OrderResponse
+    PayReplenishmentError:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the payment was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Error processing payment
+      type: object
+      title: PayReplenishmentError
+    PayReplenishmentSuccess:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the payment was successful
+          default: true
+        detail:
+          type: string
+          title: Detail
+          description: Details about the success
+          default: Payment successful
+      type: object
+      title: PayReplenishmentSuccess
+    Payment:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Payment ID
+        amount:
+          type: string
+          title: Amount
+          description: Payment amount
+        type:
+          $ref: "#/components/schemas/PaymentType"
+          description: Type of payment
+        origin:
+          $ref: "#/components/schemas/PaymentOrigin"
+          description: Origin of the payment
+        reference:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Reference
+          description: Optional reference for the payment
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+          description: Payment creation date
+      type: object
+      required:
+        - id
+        - amount
+        - type
+        - origin
+        - created_at
+      title: Payment
+    PaymentMethod:
+      properties:
+        name:
+          type: string
+          title: Name
+          description: Name of the payment method
+        value:
+          type: string
+          title: Value
+          description: Value associated with the payment method
+      type: object
+      required:
+        - name
+        - value
+      title: PaymentMethod
+    PaymentOrigin:
+      type: string
+      enum:
+        - position_purchase
+        - bybit_deposit
+        - usdt_ton_deposit
+        - usdt_trc20_deposit
+        - usdt_bep20_deposit
+        - order_refund
+        - steam_replenishment
+        - admin_adjustment
+        - other
+      title: PaymentOrigin
+    PaymentType:
+      type: string
+      enum:
+        - deposit
+        - withdraw
+      title: PaymentType
+    PaymentsSuccessResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        payments:
+          items:
+            $ref: "#/components/schemas/Payment"
+          type: array
+          title: Payments
+          description: List of payments
+        total:
+          type: integer
+          title: Total
+          description: Total number of payments
+      type: object
+      required:
+        - payments
+        - total
+      title: PaymentsSuccessResponse
+    Position:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Unique identifier for the position
+        name:
+          type: string
+          title: Name
+          description: Name of the position
+        price:
+          type: number
+          title: Price
+          description: Price of the position
+        category_id:
+          type: integer
+          title: Category Id
+          description: ID of the category this position belongs to
+        region:
+          anyOf:
+            - $ref: "#/components/schemas/RegionInfo"
+            - type: "null"
+          description: Region this position is intended for
+        fulfillment_type:
+          type: string
+          title: Fulfillment Type
+          description: "Delivery method: 'auto' (instant codes) or 'operator' (fulfilled
+            by a human operator)"
+          default: auto
+        required_fields:
+          anyOf:
+            - items:
+                $ref: "#/components/schemas/RequiredFieldSpec"
+              type: array
+            - type: "null"
+          title: Required Fields
+          description: "For operator positions: inputs the buyer must provide at purchase"
+        stock_source:
+          type: string
+          title: Stock Source
+          description: "Code source for auto positions: 'manual' (uploaded codes),
+            'external_on_demand' (bought per order), or 'external_stock'
+            (supplier-restocked local pool)"
+          default: manual
+        available_quantity:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Available Quantity
+          description: "On-demand: units buyable now (min of supplier stock and what the
+            gateway balance affords)"
+        denomination:
+          anyOf:
+            - additionalProperties: true
+              type: object
+            - type: "null"
+          title: Denomination
+          description: "Variable-denomination info for OPEN on-demand positions: {open,
+            min, max, step, decimals}. Buyer picks a face value; the unit price
+            (`price`) is per 1 unit of face value. null for fixed products."
+        is_offline:
+          type: boolean
+          title: Is Offline
+          description: "Switched off by its operator (or an admin): still listed, but
+            reads as out of stock and purchases are refused until it is switched
+            back on"
+          default: false
+        always_in_stock:
+          type: boolean
+          title: Always In Stock
+          description: "Buyable regardless of local stock count: operator positions, and
+            on-demand positions whose supplier gateway is funded."
+          readOnly: true
+      type: object
+      required:
+        - id
+        - name
+        - price
+        - category_id
+        - always_in_stock
+      title: Position
+    PositionNotFoundResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Position not found
+      type: object
+      title: PositionNotFoundResponse
+    PositionPurchaseRequest:
+      properties:
+        position_id:
+          type: integer
+          title: Position Id
+          description: ID of the position to purchase
+        quantity:
+          type: integer
+          maximum: 999
+          minimum: 1
+          title: Quantity
+          description: Quantity of the position to purchase (1..999)
+          default: 1
+        fields:
+          anyOf:
+            - additionalProperties:
+                type: string
+              type: object
+            - type: "null"
+          title: Fields
+          description: "Buyer inputs for operator-fulfilled positions, keyed by the
+            position's required_fields keys (e.g. {\"account_email\":
+            \"player@mail.com\"}). Ignored for auto-delivery positions."
+        login_code:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Login Code
+          description: Optional one-time login code for operator-fulfilled positions. When
+            the buyer already has the code, providing it here lets the operator
+            complete the order without requesting a code (the task jumps
+            straight to 'code_submitted' when claimed). Ignored for non-operator
+            positions.
+        face_value:
+          anyOf:
+            - type: number
+            - type: string
+            - type: "null"
+          title: Face Value
+          description: Chosen face value for variable-denomination (OPEN) on-demand
+            positions — within the position's denomination min/max/step. Ignored
+            otherwise.
+      type: object
+      required:
+        - position_id
+      title: PositionPurchaseRequest
+    PositionPurchaseResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the purchase was successful
+          default: true
+        purchase:
+          $ref: "#/components/schemas/PurchaseWithProducts"
+          description: Details of the purchase made
+        order_id:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Order Id
+          description: Order ID (operator-fulfilled purchases). Poll GET
+            /api/orders/{order_id} for status.
+        fulfillment:
+          anyOf:
+            - $ref: "#/components/schemas/OrderFulfillmentInfo"
+            - type: "null"
+          description: Fulfilment state for operator-fulfilled purchases
+      type: object
+      required:
+        - purchase
+      title: PositionPurchaseResponse
+    PositionResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        position:
+          $ref: "#/components/schemas/PositionWithProducts"
+          description: Details of the position
+      type: object
+      required:
+        - position
+      title: PositionResponse
+    PositionWithProducts:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Unique identifier for the position
+        name:
+          type: string
+          title: Name
+          description: Name of the position
+        price:
+          type: number
+          title: Price
+          description: Price of the position
+        category_id:
+          type: integer
+          title: Category Id
+          description: ID of the category this position belongs to
+        region:
+          anyOf:
+            - $ref: "#/components/schemas/RegionInfo"
+            - type: "null"
+          description: Region this position is intended for
+        fulfillment_type:
+          type: string
+          title: Fulfillment Type
+          description: "Delivery method: 'auto' (instant codes) or 'operator' (fulfilled
+            by a human operator)"
+          default: auto
+        required_fields:
+          anyOf:
+            - items:
+                $ref: "#/components/schemas/RequiredFieldSpec"
+              type: array
+            - type: "null"
+          title: Required Fields
+          description: "For operator positions: inputs the buyer must provide at purchase"
+        stock_source:
+          type: string
+          title: Stock Source
+          description: "Code source for auto positions: 'manual' (uploaded codes),
+            'external_on_demand' (bought per order), or 'external_stock'
+            (supplier-restocked local pool)"
+          default: manual
+        available_quantity:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Available Quantity
+          description: "On-demand: units buyable now (min of supplier stock and what the
+            gateway balance affords)"
+        denomination:
+          anyOf:
+            - additionalProperties: true
+              type: object
+            - type: "null"
+          title: Denomination
+          description: "Variable-denomination info for OPEN on-demand positions: {open,
+            min, max, step, decimals}. Buyer picks a face value; the unit price
+            (`price`) is per 1 unit of face value. null for fixed products."
+        is_offline:
+          type: boolean
+          title: Is Offline
+          description: "Switched off by its operator (or an admin): still listed, but
+            reads as out of stock and purchases are refused until it is switched
+            back on"
+          default: false
+        products_available:
+          type: integer
+          title: Products Available
+          description: Number of products available for this position
+        always_in_stock:
+          type: boolean
+          title: Always In Stock
+          description: "Buyable regardless of local stock count: operator positions, and
+            on-demand positions whose supplier gateway is funded."
+          readOnly: true
+      type: object
+      required:
+        - id
+        - name
+        - price
+        - category_id
+        - products_available
+        - always_in_stock
+      title: PositionWithProducts
+    PositionsSuccessResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        positions:
+          items:
+            $ref: "#/components/schemas/PositionWithProducts"
+          type: array
+          title: Positions
+          description: List of positions in the specified category
+        category:
+          $ref: "#/components/schemas/CategoryWithInstruction"
+          description: Category
+      type: object
+      required:
+        - positions
+        - category
+      title: PositionsSuccessResponse
+    Purchase:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Unique identifier for the purchase
+        position:
+          anyOf:
+            - $ref: "#/components/schemas/Position"
+            - $ref: "#/components/schemas/PositionWithProducts"
+          title: Position
+          description: Position purchased
+        quantity:
+          type: integer
+          title: Quantity
+          description: Total quantity of products in the purchase
+        total_price:
+          type: number
+          title: Total Price
+          description: Total amount of the purchase
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+          description: Date and time when the purchase was made
+      type: object
+      required:
+        - id
+        - position
+        - quantity
+        - total_price
+        - created_at
+      title: Purchase
+    PurchaseSuccessResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        purchase:
+          $ref: "#/components/schemas/PurchaseWithProducts"
+          description: Details of the purchase made
+      type: object
+      required:
+        - purchase
+      title: PurchaseSuccessResponse
+    PurchaseWithProducts:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Unique identifier for the purchase
+        position:
+          anyOf:
+            - $ref: "#/components/schemas/Position"
+            - $ref: "#/components/schemas/PositionWithProducts"
+          title: Position
+          description: Position purchased
+        quantity:
+          type: integer
+          title: Quantity
+          description: Total quantity of products in the purchase
+        total_price:
+          type: number
+          title: Total Price
+          description: Total amount of the purchase
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+          description: Date and time when the purchase was made
+        products:
+          items:
+            type: string
+          type: array
+          title: Products
+          description: List of product codes in the purchase
+      type: object
+      required:
+        - id
+        - position
+        - quantity
+        - total_price
+        - created_at
+        - products
+      title: PurchaseWithProducts
+    PurchasesSuccessResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        purchases:
+          items:
+            $ref: "#/components/schemas/Purchase"
+          type: array
+          title: Purchases
+          description: List of purchases made by the user
+        total:
+          type: integer
+          title: Total
+          description: Total number of purchases
+      type: object
+      required:
+        - purchases
+        - total
+      title: PurchasesSuccessResponse
+    RegionInfo:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Region identifier
+        code:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Code
+          description: Stable slug for baseline regions
+        name_en:
+          type: string
+          title: Name En
+          description: English name
+        name_ru:
+          type: string
+          title: Name Ru
+          description: Russian name
+        emoji:
+          type: string
+          title: Emoji
+          description: Emoji/flag shown next to the name
+      type: object
+      required:
+        - id
+        - name_en
+        - name_ru
+        - emoji
+      title: RegionInfo
+    ReplenishmentOrderCheckResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the check was successful
+          default: true
+        order_id:
+          type: string
+          title: Order Id
+          description: Unique identifier for the replenishment order
+        amount:
+          type: number
+          title: Amount
+          description: USD amount to be replenished
+        price:
+          type: number
+          title: Price
+          description: Total price for the replenishment
+      type: object
+      required:
+        - order_id
+        - amount
+        - price
+      title: ReplenishmentOrderCheckResponse
+    RequiredFieldSpec:
+      properties:
+        key:
+          type: string
+          title: Key
+          description: Stable machine key, e.g. 'account_email'
+        type:
+          type: string
+          title: Type
+          description: "'email' or 'text' (drives validation and input type)"
+          default: text
+        label_ru:
+          type: string
+          title: Label Ru
+          description: Field label shown to Russian-speaking buyers
+        label_en:
+          type: string
+          title: Label En
+          description: Field label shown to English-speaking buyers
+        placeholder:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Placeholder
+          description: Optional input placeholder
+        required:
+          type: boolean
+          title: Required
+          description: Whether the buyer must fill this field
+          default: true
+      type: object
+      required:
+        - key
+        - label_ru
+        - label_en
+      title: RequiredFieldSpec
+      description: One buyer input declared on an operator position.
+    SteamCatalogError:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Details about the error
+          default: Error fetching Steam catalog
+      type: object
+      title: SteamCatalogError
+    SteamCatalogResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        image:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Image
+          description: Admin-uploaded image of the Steam category
+        min_amount:
+          type: number
+          title: Min Amount
+          description: Minimum top-up amount in USD
+        max_amount:
+          type: number
+          title: Max Amount
+          description: Maximum top-up amount in USD
+        price_multiplier:
+          type: number
+          title: Price Multiplier
+          description: Client price multiplier applied to USD amount
+        regions:
+          items:
+            $ref: "#/components/schemas/SteamRegion"
+          type: array
+          title: Regions
+          description: Available regions with exchange rates
+      type: object
+      required:
+        - min_amount
+        - max_amount
+        - price_multiplier
+        - regions
+      title: SteamCatalogResponse
+    SteamRegion:
+      properties:
+        name:
+          type: string
+          title: Name
+          description: Region display name
+        currency:
+          type: string
+          title: Currency
+          description: Currency code (e.g. RUB, KZT, UAH, USD)
+        symbol:
+          type: string
+          title: Symbol
+          description: Currency symbol
+        rate:
+          type: number
+          title: Rate
+          description: "Exchange rate: 1 USD = X currency units"
+      type: object
+      required:
+        - name
+        - currency
+        - symbol
+        - rate
+      title: SteamRegion
+    SubmitCodeRequest:
+      properties:
+        code:
+          type: string
+          maxLength: 64
+          minLength: 1
+          title: Code
+          description: One-time login code from the game
+      type: object
+      required:
+        - code
+      title: SubmitCodeRequest
+    SubmitCodeResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          default: true
+        fulfillment:
+          $ref: "#/components/schemas/OrderFulfillmentInfo"
+          description: Updated fulfilment state
+      type: object
+      required:
+        - fulfillment
+      title: SubmitCodeResponse
+    TierDetails:
+      properties:
+        code:
+          type: string
+          title: Code
+          description: Stable tier code (e.g. RETAIL, TIER_1, TIER_API)
+        name:
+          type: string
+          title: Name
+          description: Display name of the tier
+        markup_percentage:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Markup Percentage
+          description: Markup percentage applied at this tier; null when the tier uses the
+            default markup
+        min_turnover:
+          type: string
+          title: Min Turnover
+          description: Minimum monthly turnover required to hold this tier
+          default: "0"
+        is_default:
+          type: boolean
+          title: Is Default
+          description: True for the default retail tier (upgrades require contacting a
+            manager)
+          default: false
+        is_max:
+          type: boolean
+          title: Is Max
+          description: True when this is the highest non-default tier the user can hold
+            (no tier above)
+          default: false
+      type: object
+      required:
+        - code
+        - name
+      title: TierDetails
+    TierProgress:
+      properties:
+        current_tier:
+          anyOf:
+            - $ref: "#/components/schemas/TierDetails"
+            - type: "null"
+          description: Tier currently assigned to the user; null if no tiers are configured
+        next_tier:
+          anyOf:
+            - $ref: "#/components/schemas/TierDetails"
+            - type: "null"
+          description: Next tier above the current one; null when the user already holds
+            the top tier
+        monthly_turnover:
+          type: string
+          title: Monthly Turnover
+          description: Sum of completed orders since the start of the current month, in
+            account currency
+        amount_to_next_tier:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Amount To Next Tier
+          description: Turnover still required to qualify for the next tier; null when
+            there is no next tier
+        progress_to_next_tier:
+          anyOf:
+            - type: number
+            - type: "null"
+          title: Progress To Next Tier
+          description: Progress toward the next tier as a fraction in [0, 1]; null when
+            there is no next tier
+        upgrade_available:
+          type: boolean
+          title: Upgrade Available
+          description: True when monthly turnover meets the next tier's threshold and the
+            upgrade can be applied by an admin
+          default: false
+      type: object
+      required:
+        - monthly_turnover
+      title: TierProgress
+    TopUp:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Unique identifier for the purchase
+        service:
+          $ref: "#/components/schemas/TopUpService"
+          description: Top-up service type
+        amount:
+          type: number
+          title: Amount
+          description: Top-up amount
+        status:
+          $ref: "#/components/schemas/TopUpStatus"
+          description: Top-up status
+        expired_at:
+          type: string
+          format: date-time
+          title: Expired At
+          description: Top-up expiration date
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+          description: Date and time when the top-up was created
+        qr_payload:
+          anyOf:
+            - type: string
+            - type: "null"
+          title: Qr Payload
+          description: QR code payload for TRC20/BEP20 payments
+      type: object
+      required:
+        - id
+        - service
+        - amount
+        - status
+        - expired_at
+        - created_at
+      title: TopUp
+    TopUpCancelSuccessResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the top-up was cancelled successfully
+          default: true
+        detail:
+          type: string
+          title: Detail
+          description: Detail message confirming the cancellation
+          default: Top-up cancelled successfully
+        topup:
+          $ref: "#/components/schemas/TopUp"
+          description: Cancelled top-up information
+      type: object
+      required:
+        - topup
+      title: TopUpCancelSuccessResponse
+    TopUpCreateRequest:
+      properties:
+        amount:
+          anyOf:
+            - type: number
+            - type: string
+          title: Amount
+          description: Amount to top up in USD
+        service:
+          $ref: "#/components/schemas/TopUpService"
+          description: Top-up service type
+      type: object
+      required:
+        - amount
+        - service
+      title: TopUpCreateRequest
+    TopUpCreateSuccessResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the top-up was created successfully
+          default: true
+        topup:
+          $ref: "#/components/schemas/TopUp"
+          description: Created top-up information
+      type: object
+      required:
+        - topup
+      title: TopUpCreateSuccessResponse
+    TopUpNotFoundResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: false
+        detail:
+          type: string
+          title: Detail
+          description: Detail message explaining the failure reason
+          default: Top-up not found
+      type: object
+      title: TopUpNotFoundResponse
+    TopUpService:
+      type: string
+      enum:
+        - usdt_trc20
+        - usdt_bep20
+      title: TopUpService
+    TopUpStatus:
+      type: string
+      enum:
+        - pending
+        - completed
+        - failed
+        - expired
+        - canceled
+      title: TopUpStatus
+    TopUpsSuccessResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Indicates if the request was successful
+          default: true
+        topups:
+          items:
+            $ref: "#/components/schemas/TopUp"
+          type: array
+          title: Topups
+          description: List of top-ups made by the user
+        total:
+          type: integer
+          title: Total
+          description: Total number of top-ups
+      type: object
+      required:
+        - topups
+        - total
+      title: TopUpsSuccessResponse
+    UserDetails:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Unique identifier for the user
+        username:
+          type: string
+          title: Username
+          description: Username of the user
+        balance:
+          type: string
+          title: Balance
+          description: Current balance of the user
+        bybit_id:
+          anyOf:
+            - type: integer
+            - type: "null"
+          title: Bybit Id
+          description: Bybit ID of the user, if linked
+        bybit_linked_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          title: Bybit Linked At
+          description: Timestamp when Bybit UID was linked
+        is_reseller:
+          type: boolean
+          title: Is Reseller
+          description: Indicates if the user is a reseller
+          default: false
+        totp_enabled:
+          type: boolean
+          title: Totp Enabled
+          description: Indicates if 2FA (TOTP) is enabled on the account
+          default: false
+        language:
+          type: string
+          title: Language
+          description: Preferred language (site locale), mirrored to Telegram notifications
+          default: ru
+        has_unread_announcements:
+          type: boolean
+          title: Has Unread Announcements
+          description: True if there are announcements published after the user's last visit
+          default: false
+        created_at:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          title: Created At
+          description: Account registration date
+      type: object
+      required:
+        - id
+        - username
+        - balance
+      title: UserDetails
+    ValidationError:
+      properties:
+        loc:
+          items:
+            anyOf:
+              - type: string
+              - type: integer
+          type: array
+          title: Location
+        msg:
+          type: string
+          title: Message
+        type:
+          type: string
+          title: Error Type
+        input:
+          title: Input
+        ctx:
+          type: object
+          title: Context
+      type: object
+      required:
+        - loc
+        - msg
+        - type
+      title: ValidationError
+  securitySchemes:
+    APIKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+tags:
+  - name: Store
+    description: Browse categories and positions, purchase digital products, and
+      view purchase history.
+  - name: Orders
+    description: "Track orders. Used to complete operator-fulfilled purchases: poll
+      an order for its fulfillment status and submit the one-time login code."
+  - name: Steam
+    description: "Steam wallet replenishment: currency rates, order creation and payment."
+  - name: TopUp
+    description: Create and manage balance top-up requests.
+  - name: Payments
+    description: View available deposit methods and payment history.
+  - name: Profile
+    description: "Authenticated user info: balance, tier progress and account status."

@@ -1,0 +1,248 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from autocards.admin import Admin
+from autocards.api import Starvell, Telegram
+from autocards.engine import Engine, OrderWorker
+from autocards.models import offer_id, validate_template
+from autocards.store import Store
+
+
+BASE = datetime(2026, 12, 10, 8, tzinfo=timezone.utc)
+
+
+def at(seconds):
+    return (BASE + timedelta(seconds=seconds)).isoformat()
+
+
+def sale(oid, short, buyer=2, status="CREATED"):
+    return {"id": oid, "shortId": short, "sellerId": 1, "buyerId": buyer,
+            "buyer": {"id": buyer, "username": f"buyer{buyer}"}, "createdAt": at(0),
+            "status": status, "basePrice": 12345, "totalPrice": 14000, "offerPublicId": "lot-" + short,
+            "offerDetails": {"game": {"name": "Roblox"}, "category": {"name": "Валюта"},
+                             "descriptions": {"rus": {"briefDescription": "50 Robux"}}}}
+
+
+def message(mid, when, content="!позвать", buyer=2, **extra):
+    return dict(id=mid, createdAt=at(when), type="DEFAULT", chatId=f"chat{buyer}",
+                authorId=buyer, content=content) | extra
+
+
+def paid(oid, when, buyer=2):
+    return message("paid-" + oid, when, buyer=buyer, type="NOTIFICATION", authorId=None,
+                   order={"id": oid}, metadata={"notificationType": "ORDER_PAYMENT"})
+
+
+class StageOne(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "state"
+        self.orders = [sale("one", "A1")]
+        self.messages = [paid("one", 3)]
+        self.reviews = []
+        self.sent, self.telegram_sent, self.review_sent = [], [], []
+        self.attempts = []
+        self.send_status = 201
+        app = web.Application()
+        app.router.add_route("*", "/{endpoint:.*}", self.respond)
+        self.server = TestServer(app)
+        await self.server.start_server()
+        self.addAsyncCleanup(self.server.close)
+        session = aiohttp.ClientSession()
+        self.addAsyncCleanup(session.close)
+        self.api = Starvell(session, "example")
+        self.tg = Telegram(session, "test", 42)
+        self.api.http.base = str(self.server.make_url("/api")).rstrip("/")
+        self.tg.http.base = str(self.server.make_url("/tg/"))
+        self.plugins = {}
+        await self.boot()
+
+    async def boot(self):
+        self.store = Store(self.path)
+        self.addCleanup(self.store.db.close)
+        self.store.put("start", BASE.timestamp() - 10)
+        self.engine = Engine(self.api, self.tg, self.store, self.plugins)
+        await self.engine.identify()
+        self.addAsyncCleanup(self.stop_workers, self.engine)
+
+    @staticmethod
+    async def stop_workers(engine):
+        for worker in engine.workers.values():
+            if not worker.task.done():
+                await worker.close()
+
+    async def respond(self, request):
+        path = request.path
+        body = await request.json() if request.method == "POST" else {}
+        if path.startswith("/api/"):
+            self.assertEqual(request.headers["Cookie"], "session=example")
+        if path == "/api/profiles/me":
+            data = {"id": 1, "publicId": "seller"}
+        elif path == "/api/orders/list":
+            f = body["filter"]
+            self.assertEqual(f["userType"], "seller")
+            data = [o for o in self.orders if f.get("status", o["status"]) == o["status"]
+                    and f.get("username", o["buyer"]["username"]) == o["buyer"]["username"]]
+            data = data[body["offset"]:][:body["limit"]]
+        elif path.startswith("/api/orders/"):
+            data = next(o for o in self.orders if path.endswith("/" + o["id"]))
+        elif path == "/api/chats/list-open-order":
+            self.assertEqual(body["role"], "SELLER")
+            data = [{"id": f"chat{i}", "participants": [{"id": 1}, {"id": i}]} for i in (2, 3)]
+        elif path == "/api/messages/list-v2":
+            items = [m for m in reversed(self.messages) if m["chatId"] == body["chatId"]]
+            if "beforeId" in body:
+                i = next(i for i, m in enumerate(items) if m["id"] == body["beforeId"])
+                items = items[i+1:]
+            page = items[:body["limit"]]
+            data = dict(items=page, hasMoreBefore=len(page) < len(items), nextCursor=page[-1]["id"] if page else None)
+        elif path == "/api/messages/send":
+            self.attempts.append(body)
+            if self.send_status != 201:
+                return web.json_response({}, status=self.send_status, headers={"Retry-After": "1"})
+            self.sent.append(body)
+            data = {"id": "reply"}
+        elif path == "/api/reviews/list":
+            self.assertEqual(body["filter"], {"recipientPublicId": "seller"})
+            p = body["pagination"]
+            data = self.reviews[p["offset"]:][:p["limit"]]
+        elif path == "/api/review-responses/create":
+            self.review_sent.append(body)
+            data = {"id": "response"}
+        elif path == "/tg/sendMessage":
+            self.telegram_sent.append(body)
+            data = {"ok": True, "result": {}}
+        else:
+            self.fail(f"Метод вне первой стадии: {path}")
+        return web.json_response(data)
+
+    async def test_chat_boundaries_and_same_buyer(self):
+        self.orders.extend([sale("two", "A2"), sale("three", "B1", 3)])
+        self.messages = [message("early", 1), paid("one", 3), paid("two", 4), paid("three", 4, 3),
+                         message("ambiguous", 5), message("unknown", 6, "!новая"),
+                         message("seller", 6, authorId=1), message("auto", 6, metadata={"isAuto": True}),
+                         message("wrong", 7, "!позвать #B1"), message("correct", 8, "!позвать #A2"),
+                         message("other", 9, buyer=3)]
+        await self.engine.sales()
+        self.assertCountEqual([(m["chatId"], m["replyToMessageId"]) for m in self.sent],
+                              [("chat2", "correct"), ("chat3", "other")])
+        self.assertIn("A2", next(m["content"] for m in self.sent if m["chatId"] == "chat2"))
+        self.assertTrue(any("123,45 ₽" in m["text"] for m in self.telegram_sent))
+        self.orders[0].update(status="COMPLETED", completedAt=at(10))
+        self.messages.extend([message("after", 12, "!позвать #A1"), message("remaining", 13)])
+        await self.engine.sales()
+        self.assertEqual(self.sent[-1]["replyToMessageId"], "remaining")
+        self.assertEqual(len(self.sent), 3)
+
+    async def test_inactive_overlap_during_downtime(self):
+        self.orders.append(sale("two", "A2", status="COMPLETED") | {"completedAt": at(10)})
+        self.messages.extend([message("unclear", 5), message("ok", 11)])
+        await self.engine.sales()
+        self.assertEqual([m["replyToMessageId"] for m in self.sent], ["ok"])
+
+    async def test_restart_review_and_plugin(self):
+        plugin = AsyncMock()
+        self.plugins["sample"] = plugin
+        self.store.bind(offer_id("https://starvell.com/offers/lot-A1?from=chat"), "sample")
+        self.messages.append(message("hello", 4, "!привет"))
+        self.store.command("!привет", "Здравствуйте, {buyer}")
+        self.reviews = [{"id": "good", "orderId": "one", "createdAt": at(12)},
+                        {"id": "answered", "orderId": "one", "createdAt": at(11), "reviewResponse": {"id": "r"}},
+                        {"id": "old", "orderId": "one", "createdAt": at(-40)}]
+        await self.engine.sales()
+        await self.engine.reviews()
+        await self.stop_workers(self.engine)
+        self.store.db.close()
+        await self.boot()
+        await self.engine.sales()
+        await self.engine.reviews()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0]["content"], "Здравствуйте, buyer2")
+        self.assertEqual(self.review_sent, [{"reviewId": "good", "content": "Спасибо за покупку! 10.12.2026 вы приобрели «50 Robux»."}])
+        plugin.on_order.assert_awaited_once()
+        self.assertEqual(plugin.on_order.await_args.args[0].id, "one")
+
+    async def test_write_failures_and_history_pagination(self):
+        self.messages.extend([message(str(n), n + 4, "текст") for n in range(60)] + [message("last", 70)])
+        self.send_status = 429
+        await self.engine.sales()
+        self.assertIsNone(self.store.status("message/last"))
+        self.send_status = 502
+        await self.engine.sales()
+        self.assertEqual(self.store.unresolved(), ["message/last"])
+        self.store.put("chat/chat2", "59")
+        self.send_status = 201
+        await self.engine.sales()
+        self.assertEqual(len(self.attempts), 2)
+        self.assertFalse(self.sent)
+
+    async def test_connection_check_is_read_only(self):
+        self.assertTrue(await self.api.check())
+        self.orders.clear()
+        self.assertFalse(await self.api.check())
+        self.assertEqual(self.attempts + self.review_sent + self.telegram_sent, [])
+
+    async def test_messages_around_reopened_order(self):
+        self.messages.extend([
+            message("early", 1, "!позвать #A1"),
+            message("closed", 4, type="NOTIFICATION", orderId="one", metadata={"notificationType": "ORDER_COMPLETED"}),
+            message("inactive", 5),
+            message("reopened", 6, type="NOTIFICATION", orderId="one", metadata={"notificationType": "ORDER_REOPENED"}),
+            message("valid", 7),
+        ])
+        self.messages.sort(key=lambda m: m["createdAt"])
+        await self.engine.sales()
+        self.assertEqual([m["replyToMessageId"] for m in self.sent], ["valid"])
+
+    async def test_menu(self):
+        admin = Admin(self.tg, self.engine)
+        def click(text, sender=42, kind="private"):
+            return admin.handle({"message": {"chat": {"type": kind, "id": 42}, "from": {"id": sender}, "text": text}})
+        self.assertIsNone(click("Автоответы", sender=12))
+        self.assertIsNone(click("Ответ на отзыв", kind="group"))
+        for t in ("/start", "Автоответы", "Добавить или изменить команду", "!ПРИВЕТ", "Привет {buyer}",
+                  "Ответ на отзыв", "Спасибо за {product}!", "Добавить или изменить команду", "!позвать", "Вызвал"):
+            click(t)
+        self.assertEqual(self.store.commands()["!привет"], "Привет {buyer}")
+        self.assertEqual(self.store.commands()["!позвать"], "Вызвал")
+        self.assertEqual(self.store.get("review"), "Спасибо за {product}!")
+        self.plugins["demo"] = AsyncMock()
+        for t in ("Плагины", "Привязать объявление", "demo", "https://starvell.com/offers/lot-A1"):
+            click(t)
+        self.assertEqual(self.store.bindings(), [("lot-A1", "demo")])
+        for t in ("Отвязать объявление", "demo", "https://starvell.com/offers/lot-A1"):
+            click(t)
+        self.assertFalse(self.store.bindings())
+        with self.assertRaises(ValueError):
+            validate_template("{buyer.__class__}", 1000)
+        with self.assertRaises(ValueError):
+            offer_id("https://starvell.com.example/offers/123")
+
+    async def test_independent_order_workers(self):
+        first, second = OrderWorker("one"), OrderWorker("two")
+        self.addAsyncCleanup(first.close)
+        self.addAsyncCleanup(second.close)
+        release = asyncio.Event()
+        trace = []
+        async def hold():
+            trace.append("start")
+            await release.wait()
+            trace.append("end")
+        async def mark(text):
+            trace.append(text)
+        job = asyncio.create_task(first.submit(hold))
+        queued = asyncio.create_task(first.submit(mark, "next"))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(second.submit(mark, "independent"), 1)
+        release.set()
+        await asyncio.gather(job, queued)
+        self.assertEqual(trace, ["start", "independent", "end", "next"])
