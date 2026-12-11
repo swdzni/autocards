@@ -9,10 +9,10 @@ from .models import ContractError, identifier, instant, Order
 
 
 class ApiError(RuntimeError):
-    def __init__(self, service, method, status=None):
+    def __init__(self, service, method, status=None, reason=None):
         hint = {401: "проверьте учётные данные", 403: "проверьте права доступа",
                 429: "превышен лимит запросов"}.get(status, "проверьте соединение и доступность API")
-        super().__init__(f"{service} {method}: {status or 'ошибка связи/ответа'} — {hint}")
+        super().__init__(f"{service} {method}: {status or 'ошибка связи/ответа'} — {reason or hint}")
         self.status = status
 
 
@@ -37,7 +37,16 @@ class Http:
                         delay = 60
                     self.cooldown = time.monotonic() + max(1, delay)
                 if not 200 <= response.status < 300:
-                    raise ApiError(self.name, endpoint, response.status)
+                    reason = None
+                    if self.name == "Starvell" and response.status == 403 and response.content_type == "application/json":
+                        try:
+                            error = await response.json()
+                        except ValueError:
+                            error = None
+                        data = error.get("data") if isinstance(error, dict) else None
+                        if isinstance(data, dict) and data.get("code") == "SESSION_NOT_FOUND":
+                            reason = "SESSION_NOT_FOUND — обновите cookie session и перезапустите бота"
+                    raise ApiError(self.name, endpoint, response.status, reason)
                 body = await response.read()
                 result = json.loads(body) if body else None
                 if isinstance(result, dict) and (result.get("ok") is False or result.get("success") is False):
@@ -73,7 +82,10 @@ class Starvell:
         data = await self.http.call("/profiles/me")
         if not isinstance(data, dict) or data.get("isImitated"):
             raise ContractError("Ожидался профиль владельца сессии")
-        return identifier(data.get("id")), identifier(data.get("publicId"), "publicId")
+        user = data.get("user", data)
+        if not isinstance(user, dict):
+            raise ContractError("В профиле отсутствует объект user")
+        return identifier(user.get("id")), identifier(user.get("publicId"), "publicId")
 
     async def check(self):
         seller, public = await self.profile()
@@ -178,8 +190,17 @@ class Telegram:
         self.owner = owner
 
     async def updates(self, offset):
-        data = await self.http.call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message"]})
+        data = await self.http.call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]})
         return data["result"]
+
+    async def offer(self, text, buttons):
+        payload = {"chat_id": self.owner, "text": text}
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": buttons}
+        await self.http.call("sendMessage", payload)
+
+    async def acknowledge(self, query_id, text):
+        await self.http.call("answerCallbackQuery", {"callback_query_id": query_id, "text": text})
 
     async def send(self, text, buttons=None):
         payload = {"chat_id": self.owner, "text": text[:4096], "link_preview_options": {"is_disabled": True}}

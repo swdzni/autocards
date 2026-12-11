@@ -86,7 +86,7 @@ class StageOne(unittest.IsolatedAsyncioTestCase):
         if path.startswith("/api/"):
             self.assertEqual(request.headers["Cookie"], "session=example")
         if path == "/api/profiles/me":
-            data = {"id": 1, "publicId": "seller"}
+            data = {"user": {"id": 1, "publicId": "seller"}, "isImitated": False}
         elif path == "/api/orders/list":
             f = body["filter"]
             self.assertEqual(f["userType"], "seller")

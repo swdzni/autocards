@@ -5,6 +5,7 @@ import logging
 import time
 
 from .api import ApiError
+from .plugins.suppliers.base import SupplierError
 from .models import ContractError, Order, identifier, instant
 
 
@@ -13,7 +14,7 @@ async def isolated(label, operation):
         return await operation
     except Exception as exc:
         # Keep identifiers and contract errors, never dump remote payloads.
-        reason = str(exc) if isinstance(exc, (ApiError, ContractError)) else type(exc).__name__
+        reason = str(exc) if isinstance(exc, (ApiError, ContractError, SupplierError)) else type(exc).__name__
         logging.error("%s: %s", label, reason)
         return False
 
@@ -55,6 +56,7 @@ class Engine:
         self.telegram = telegram
         self.store = store
         self.plugins = plugins
+        self.fulfillment = None
         self.seller = None
         self.active = {}
         self.workers = {}
@@ -94,6 +96,8 @@ class Engine:
         notice = order.render("Заказ #{order}\nПокупатель: {buyer}\nГруппа: {group}\nТовар: {product}\n"
                               "К получению до вывода: {proceeds}", 4096)
         await self.once(f"order/{order.id}", lambda: self.telegram.send(notice))
+        if self.fulfillment:
+            await isolated(f"Выдача {order.id}", self.fulfillment.process(order))
         for offer, name in self.store.bindings():
             if offer != order.offer or name not in self.plugins:
                 continue
@@ -130,6 +134,9 @@ class Engine:
         # Order actors have separate immutable contexts. Read a shared buyer chat once.
         await asyncio.gather(isolated("Чаты", self.dispatch_chats(orders)),
                              *(isolated(f"Заказ {o.id}", self.workers[o.id].submit(self.accept, o)) for o in orders.values()))
+
+        if self.fulfillment:
+            await self.fulfillment.reconcile(orders)
 
     async def dispatch_chats(self, orders):
         chat_map = await self.api.chats(self.seller) if any(not o.chat for o in orders.values()) else {}

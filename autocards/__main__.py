@@ -14,6 +14,9 @@ from .admin import Admin
 from .api import ApiError, Starvell, Telegram
 from .engine import Engine
 from .models import ContractError
+from .fulfillment import Fulfillment
+from .plugins.suppliers import configured
+from .plugins.suppliers.base import SupplierError
 from .plugins import discover
 from .store import Store
 
@@ -29,13 +32,29 @@ def single_instance(path):
         yield
 
 
-async def run(check):
+async def run(check, check_suppliers=False):
     load_dotenv(Path(".env"))
+    if check_suppliers:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), cookie_jar=aiohttp.DummyCookieJar()) as session:
+            providers = configured(session, strict=True)
+            if not providers:
+                raise ValueError("Нет настроенных поставщиков. Заполните URL и ключи в .env")
+            failed = []
+            for name, provider in providers.items():
+                try:
+                    await provider.check()
+                    logging.info("%s: доступ подтверждён", name)
+                except SupplierError as exc:
+                    failed.append(str(exc))
+            if failed:
+                raise ValueError(", ".join(failed))
+        return
     keys = ("STARVELL_SESSION", "TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_ID")
     missing = [k for k in keys if not os.getenv(k)]
     if missing:
         raise ValueError("Заполните в .env: " + ", ".join(missing))
     cookie, token, owner = (os.environ[k].strip() for k in keys)
+    cookie = cookie.removeprefix("session=")
     if not re.fullmatch(r"[!-~]+", cookie) or any(c in cookie for c in ';"\\,'):
         raise ValueError("STARVELL_SESSION должен содержать только значение cookie session")
     if not re.fullmatch(r"\d+:[\w-]+", token) or not re.fullmatch(r"[1-9][0-9]*", owner):
@@ -61,6 +80,7 @@ async def run(check):
             store = Store(path)
             try:
                 engine = Engine(api, tg, store, discover())
+                engine.fulfillment = Fulfillment(engine, configured(session))
                 logging.info("Запуск опроса Starvell и Telegram")
                 if store.unresolved():
                     logging.warning("Есть неподтверждённые операции. Откройте «Проверить отправки»")
@@ -72,10 +92,11 @@ async def run(check):
 def main():
     parser = argparse.ArgumentParser(description="Бот продавца Starvell")
     parser.add_argument("--check", action="store_true", help="проверить авторизацию без отправки сообщений")
+    parser.add_argument("--check-suppliers", action="store_true", help="проверить настроенные API поставщиков без покупки")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        asyncio.run(run(args.check))
+        asyncio.run(run(args.check, args.check_suppliers))
     except KeyboardInterrupt:
         logging.info("Бот остановлен")
     except (ValueError, ApiError, ContractError, OSError) as exc:

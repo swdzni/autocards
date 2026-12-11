@@ -19,7 +19,7 @@ class OrderPlugin(ABC):
 def discover():
     plugins = {}
     for entry in iter_modules(__path__):
-        if entry.name.startswith("_"):
+        if entry.name.startswith("_") or entry.name == "suppliers":
             continue
         try:
             plugin = import_module(f"{__name__}.{entry.name}").Plugin()

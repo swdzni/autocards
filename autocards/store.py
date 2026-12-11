@@ -12,11 +12,22 @@ class Store:
             CREATE TABLE IF NOT EXISTS commands (name TEXT PRIMARY KEY, template TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS bindings (offer TEXT NOT NULL, plugin TEXT NOT NULL,
                 PRIMARY KEY (offer,plugin));
+            CREATE TABLE IF NOT EXISTS supplier_items (offer TEXT, provider TEXT, sku TEXT NOT NULL,
+                PRIMARY KEY (offer, provider));
+            CREATE TABLE IF NOT EXISTS purchases (
+                id INTEGER PRIMARY KEY, oid TEXT NOT NULL UNIQUE, reference TEXT NOT NULL UNIQUE,
+                offer TEXT NOT NULL, buyer TEXT NOT NULL, quantity INTEGER NOT NULL,
+                stage TEXT NOT NULL DEFAULT 'offers', options TEXT NOT NULL DEFAULT '{}',
+                revision INTEGER NOT NULL DEFAULT 0, provider TEXT, remote TEXT, delivery TEXT,
+                sent INTEGER NOT NULL DEFAULT 0, reason TEXT);
             CREATE TABLE IF NOT EXISTS actions (name TEXT PRIMARY KEY, status TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS openings (id TEXT PRIMARY KEY, since REAL NOT NULL);
             INSERT OR IGNORE INTO commands VALUES ('!позвать','Продавцу передан ваш вызов по заказу #{order}.');
             INSERT OR IGNORE INTO settings VALUES ('review','Спасибо за покупку! {date} вы приобрели «{product}».');
         """)
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(supplier_items)")}
+        if "label" not in columns:
+            self.db.execute("ALTER TABLE supplier_items ADD COLUMN label TEXT NOT NULL DEFAULT ''")
         self.db.execute("INSERT OR IGNORE INTO settings VALUES ('start',?)", (str(time.time()),))
 
     def get(self, name, default=None):

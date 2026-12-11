@@ -58,6 +58,9 @@ class Order:
     paid: float | None
     ended: float | None
 
+    quantity: int | None = None
+    fulfillable: bool = True
+
     fields = ("date", "product", "group", "buyer", "order", "proceeds")
 
     @classmethod
@@ -90,7 +93,11 @@ class Order:
                    identifier(raw["offerPublicId"]) if raw.get("offerPublicId") else None,
                    int(amount) if amount is not None else None, instant(raw.get("createdAt")), status,
                    identifier(chat) if chat else None, instant(raw["paidAt"]) if raw.get("paidAt") else None,
-                   instant(end) if end else None)
+                   instant(end) if end else None,
+                   raw.get("quantity") if type(raw.get("quantity")) is int and raw["quantity"] > 0 else None,
+                   not (raw.get("sellerCompletedAt") or raw.get("isSellerCompleted") or raw.get("dispute")
+                        or raw.get("refundRequest") or raw.get("deliveredGoods")
+                        or details.get("instantDelivery") or details.get("deliveredGoods")))
 
     def values(self):
         amount = self.proceeds

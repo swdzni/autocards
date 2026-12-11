@@ -2,11 +2,12 @@ import asyncio
 import logging
 import re
 
+from .supplier_menu import SupplierMenu
 from .api import ApiError
 from .models import Order, offer_id, validate_template
 
 
-MENU = [["Заказы", "Автоответы"], ["Плагины", "Проверить отправки"]]
+MENU = [["Заказы", "Автоответы"], ["Плагины", "Поставщики"], ["Проверить отправки"]]
 REPLIES = [["Добавить или изменить команду", "Ответ на отзыв"], ["Меню"]]
 PLUGINS = [["Привязать объявление", "Отвязать объявление"], ["Меню"]]
 
@@ -18,17 +19,36 @@ class Admin:
         self.store = engine.store
         self.step = None
         self.choice = None
+        self.suppliers = SupplierMenu(engine.fulfillment) if engine.fulfillment else None
 
-    def handle(self, update):
+    def owner_text(self, update):
         msg = update.get("message", {})
         chat = msg.get("chat", {})
         if (chat.get("type") != "private" or chat.get("id") != self.telegram.owner
                 or msg.get("from", {}).get("id") != self.telegram.owner or not msg.get("text")):
             return None
-        value = msg["text"].strip()
+        return msg["text"].strip()
+
+    async def receive(self, update):
+        value = self.owner_text(update)
+        if (value and self.suppliers and self.suppliers.step in ("search", "results")
+                and value not in ("/start", "/menu", "/cancel", "Меню", "Поставщики")):
+            return await self.suppliers.browse(value)
+        return self.handle(update)
+
+    def handle(self, update):
+        value = self.owner_text(update)
+        if not value:
+            return None
         if value in {"/start", "/menu", "/cancel", "Меню"}:
             self.step = None
+            if self.suppliers:
+                self.suppliers.step = None
             return "Управление магазином Starvell", MENU
+        if self.suppliers and self.step is None:
+            result = self.suppliers.handle(value)
+            if result:
+                return result
         if self.step == "name":
             if not re.fullmatch(r"![\w-]{1,48}", value):
                 return "Введите имя команды, например !привет.", [["Меню"]]
@@ -86,13 +106,28 @@ class Admin:
                     "Все зарегистрированные отправки подтверждены."), MENU
         return "Выберите действие.", MENU
 
+    async def callback(self, query):
+        chat = (query.get("message") or {}).get("chat") or {}
+        if (chat.get("type") == "private" and chat.get("id") == self.telegram.owner
+                and query.get("from", {}).get("id") == self.telegram.owner and self.suppliers):
+            result = self.engine.fulfillment.choose(query.get("data", ""))
+            await self.telegram.acknowledge(query["id"], result)
+
     async def run(self):
         offset = int(self.store.get("telegram_offset", 0))
         while True:
             try:
                 for update in await self.telegram.updates(offset):
                     try:
-                        result = self.handle(update)
+                        if "callback_query" in update:
+                            result = None
+                            # A repeated update cannot select a second supplier.
+                            try:
+                                await self.callback(update["callback_query"])
+                            except ApiError as exc:
+                                logging.warning("Ответ на кнопку Telegram: %s", exc)
+                        else:
+                            result = await self.receive(update)
                     except ValueError as exc:
                         result = (str(exc), [["Меню"]])
                     offset = update["update_id"] + 1

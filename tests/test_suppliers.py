@@ -1,0 +1,292 @@
+import asyncio
+from dataclasses import replace
+from decimal import Decimal
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from autocards.admin import Admin
+from autocards.api import ApiError
+from autocards.engine import Engine
+from autocards.fulfillment import Fulfillment
+from autocards.models import Order
+from autocards.plugins.suppliers import AppRoute, DPGame, FazerCards
+from autocards.plugins.suppliers.base import Unavailable
+from autocards.store import Store
+
+
+class Suppliers(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", self.respond)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        session = aiohttp.ClientSession()
+        self.addAsyncCleanup(session.close)
+        self.providers = {}
+        for cls in (DPGame, AppRoute, FazerCards):
+            obj = cls(session, "https://example.test", "fixture")
+            obj.base = str(server.make_url("/")).rstrip("/")
+            self.providers[obj.name] = obj
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "state"
+        self.order = Order("sale1", "A1", "user2", "Alice", "Steam", "Gift card", "lot1", 23000,
+                           1700000000, "CREATED", "c2", None, None, 2)
+        self.skus = {"dpgame": "42", "fazercards": "steam/card-us", "approute": "steam/us"}
+        self.api = AsyncMock()
+        self.tg = AsyncMock()
+        self.tg.owner = 123
+        self.api.chats.return_value = {"user2": {"c2"}}
+        self.price = "9.875"
+        self.stock = 2
+        self.charges = []
+        self.reads = []
+        self.simulate_timeout = False
+        self.pending_dp = False
+        self.boot()
+        for name, sku in self.skus.items():
+            self.store.db.execute("INSERT INTO supplier_items(offer,provider,sku) VALUES('lot1',?,?)", (name, sku))
+
+    def boot(self):
+        self.store = Store(self.path)
+        self.addCleanup(self.store.db.close)
+        self.engine = Engine(self.api, self.tg, self.store, {})
+        self.engine.seller = "1"
+        self.engine.details = AsyncMock(return_value=self.order)
+        self.flow = self.engine.fulfillment = Fulfillment(self.engine, self.providers)
+        self.admin = Admin(self.tg, self.engine)
+
+    async def respond(self, request):
+        self.assertEqual(request.headers["X-API-Key"], "fixture")
+        path = request.path
+        if request.method == "POST":
+            self.charges.append((path, await request.json(), request.headers.get("Idempotency-Key")))
+            if self.simulate_timeout:
+                return web.Response(status=502)
+        else:
+            self.reads.append((path, dict(request.query)))
+        position = {"id": 42, "price": self.price, "products_available": self.stock, "fulfillment_type": "auto"}
+        if path == "/api/store/catalog":
+            self.assertEqual(request.query["q"], "Roblox")
+            rows = [{"id": n, "name": f"{amount} Robux", "category": {"name": "Roblox"},
+                     "region": {"name_en": "Global"}} for n, amount in [(42, 50), (43, 500)]]
+            data = {"success": True, "positions": rows, "total": len(rows)}
+        elif path == "/giftcards":
+            data = {"ok": True, "items": [{"category_id": "steam", "name": "Roblox Global"}],
+                    "meta": {"has_more": False}}
+        elif path == "/api/v1/services":
+            data = {"statusCode": 0, "data": {"items": [{"type": "voucher", "id": "steam", "name": "Roblox Global"}]}}
+        elif path == "/api/store/positions/42":
+            data = {"success": True, "position": position}
+        elif path == "/api/store/positions/purchase":
+            data = {"success": True, "order_id": "dp-8", "purchase": {"id": 8, "position": position,
+                    "quantity": 2, "products": [] if self.pending_dp else ["dp1", "dp2"]}}
+        elif path == "/api/orders/dp-8":
+            data = {"success": True, "order_id": "dp-8", "status": "completed", "items": [
+                {"position_id": 42, "quantity": 2, "status": "completed", "products": ["dp1", "dp2"]}]}
+        elif path == "/giftcards/cards":
+            self.assertEqual(request.query["category_id"], "steam")
+            data = {"ok": True, "category_id": "steam", "offers": [{"card_id": "card-us", "stock": self.stock,
+                    "min_order_quantity": 1, "max_order_quantity": 3, "price_usd": self.price, "name": "50 Robux"},
+                    {"card_id": "card-500", "name": "500 Robux", "stock": 10, "price_usd": "8",
+                     "min_order_quantity": 1, "max_order_quantity": 10}]}
+        elif path == "/giftcards/order":
+            data = {"ok": True, "order": {"kind": "gift_card", "id": "ord-12", "status": "processing"}}
+        elif path == "/orders/ord-12":
+            data = {"ok": True, "order": {"kind": "gift_card", "id": "ord-12", "status": "completed", "cards": ["fz1", "fz2"]}}
+        elif path == "/api/v1/services/steam":
+            item = {"id": "us", "inStock": self.stock, "price": self.price, "currency": "USD"}
+            data = {"statusCode": 0, "data": {"id": "steam", "type": "voucher", "items": [item | {"name": "50 Robux"},
+                        {"id": "large", "name": "500 Robux"}]}}
+        elif path == "/api/v1/orders" and request.method == "POST":
+            return web.json_response({"statusCode": 1, "data": {"orderId": "ar-5", "status": "IN_PROGRESS"}}, status=202)
+        elif path == "/api/v1/orders":
+            self.assertEqual(request.query["orderId"], "ar-5")
+            revealed = request.query.get("unhide") == "true"
+            item = {"orderId": "ar-5", "status": "completed", "itemId": "us", "quantity": 2,
+                    "vouchers": [{"pin": p if revealed else "****"} for p in ("ar1", "ar2")]}
+            data = {"statusCode": 0, "data": {"page": {"items": [item]}}}
+        else:
+            self.fail(path)
+        return web.json_response(data)
+
+    async def prompt(self):
+        await self.engine.accept(self.order)
+        return self.tg.offer.await_args.args[1]
+
+    async def select(self, name):
+        buttons = await self.prompt()
+        self.assertEqual(len(buttons), 3)
+        button = next(row[0] for row in buttons if row[0]["text"].startswith(name))
+        self.assertIn("$19.75", button["text"])
+        callback = {"id": "query", "from": {"id": 123}, "message": {"chat": {"type": "private", "id": 123}},
+                    "data": button["callback_data"]}
+        await self.admin.callback(callback | {"from": {"id": 10}})
+        self.assertEqual(self.flow.row("sale1")["stage"], "offers")
+        await self.admin.callback(callback)
+        await self.admin.callback(callback)
+        return button["callback_data"]
+
+    async def completed(self, name):
+        await self.select(name)
+        await self.engine.accept(self.order)
+        row = self.flow.row("sale1")
+        if row["stage"] == "waiting":
+            self.store.db.close()
+            self.boot()
+            await self.engine.accept(self.order)
+        self.assertEqual(self.flow.row("sale1")["stage"], "done")
+        await self.engine.accept(self.order)
+        self.assertEqual(len(self.charges), 1)
+        self.assertEqual(self.api.paced.await_count, 2)
+        self.assertTrue(all(c.args[1]["chatId"] == "c2" for c in self.api.paced.await_args_list))
+        return self.charges[0]
+
+    async def test_dp_instant(self):
+        path, body, key = await self.completed("dpgame")
+        self.assertEqual((path, body, key), ("/api/store/positions/purchase", {"position_id": 42, "quantity": 2}, None))
+
+    async def test_dp_delayed(self):
+        self.pending_dp = True
+        await self.completed("dpgame")
+        self.assertIn(("/api/orders/dp-8", {}), self.reads)
+
+    async def test_fazer(self):
+        path, body, key = await self.completed("fazercards")
+        self.assertEqual(key, self.flow.row("sale1")["reference"])
+        self.assertEqual(body, {"category_id": "steam", "card_id": "card-us", "quantity": 2})
+
+    async def test_approute(self):
+        path, body, key = await self.completed("approute")
+        self.assertEqual(body["referenceId"], self.flow.row("sale1")["reference"])
+        self.assertEqual(body["orders"], [{"denominationId": "us", "quantity": 2, "isLongOrder": False, "fields": []}])
+        self.assertIn(("/api/v1/orders", {"orderId": "ar-5", "unhide": "true"}), self.reads)
+        self.assertIn("ar2", self.api.paced.await_args.args[1]["content"])
+
+    async def test_requote_then_cancel(self):
+        stale = await self.select("dpgame")
+        self.price = "12"
+        await self.engine.accept(self.order)
+        await self.prompt()
+        self.flow.choose(stale)
+        self.assertEqual(self.flow.row("sale1")["stage"], "offers")
+        await self.select_current("dpgame")
+        self.engine.details.return_value = replace(self.order, status="REFUND")
+        await self.engine.accept(self.order)
+        self.assertEqual(self.flow.row("sale1")["stage"], "cancelled")
+        self.assertFalse(self.charges)
+
+    async def select_current(self, name):
+        row = self.flow.row("sale1")
+        self.flow.choose(f"buy:{row['id']}:{row['revision']}:{name}")
+
+    async def test_ambiguous_purchase_survives_restart(self):
+        self.simulate_timeout = True
+        await self.select("dpgame")
+        await self.engine.accept(self.order)
+        self.store.db.close()
+        self.boot()
+        await self.engine.accept(self.order)
+        self.assertEqual(self.flow.row("sale1")["stage"], "hold")
+        self.assertEqual(len(self.charges), 1)
+        self.api.paced.assert_not_awaited()
+
+    async def test_auto_and_instruction(self):
+        self.store.put("supplier_mode", "auto")
+        self.store.put("auto_since", self.order.created-1)
+        self.store.put("default_supplier", "dpgame")
+        self.store.put("instruction", "Отзыв о заказе {order}")
+        await self.engine.accept(self.order)
+        self.tg.offer.assert_not_awaited()
+        self.assertIn("Отзыв о заказе A1", self.api.paced.await_args.args[1]["content"])
+        self.assertIsNone(self.flow.row("sale1")["delivery"])
+
+    async def test_out_of_stock(self):
+        self.stock = 1
+        for name, provider in self.providers.items():
+            with self.assertRaises(Unavailable):
+                await provider.quote(self.skus[name], 2)
+        self.assertEqual(await self.prompt(), [])
+        self.assertFalse(self.charges)
+
+    async def test_ambiguous_chat(self):
+        await self.select("dpgame")
+        self.api.chats.return_value = {"user2": {"other", "c2"}}
+        await self.engine.accept(self.order)
+        self.assertFalse(self.charges)
+
+    async def test_click_during_repricing(self):
+        await self.prompt()
+        row = self.flow.row("sale1")
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+        async def quote(sku, quantity):
+            entered.set()
+            await resume.wait()
+            return Decimal("99")
+        self.providers["dpgame"].quote = quote
+        cycle = asyncio.create_task(self.engine.accept(self.order))
+        await entered.wait()
+        self.flow.choose(f"buy:{row['id']}:{row['revision']}:dpgame")
+        resume.set()
+        await cycle
+        self.assertFalse(self.charges)
+        self.assertEqual(self.flow.row("sale1")["stage"], "offers")
+
+    async def test_delivery_interrupted_after_first_code(self):
+        await self.select("dpgame")
+        self.api.paced.side_effect = [None, ApiError("Starvell", "/messages/send", 502)]
+        await self.engine.accept(self.order)
+        self.store.db.close()
+        self.boot()
+        await self.engine.accept(self.order)
+        row = self.flow.row("sale1")
+        self.assertEqual((row["stage"], row["sent"]), ("hold", 1))
+        self.assertEqual(self.api.paced.await_count, 2)
+        self.assertEqual(len(self.charges), 1)
+
+    async def test_supplier_menu(self):
+        def click(text):
+            return self.admin.handle({"message": {"from": {"id": 123}, "chat": {"type": "private", "id": 123}, "text": text}})
+        for text in ("Поставщики", "Связать позицию", "fazercards", "https://starvell.com/offers/lot2 cat/card",
+                     "Основной поставщик", "fazercards", "Режим выдачи", "Авто у основного",
+                     "Инструкция покупателю", "Отзыв для {order}"):
+            click(text)
+        self.assertEqual(self.store.get("default_supplier"), "fazercards")
+        self.assertEqual(self.store.get("supplier_mode"), "auto")
+        self.assertEqual(self.store.get("instruction"), "Отзыв для {order}")
+        self.assertEqual(self.flow.mappings("lot2"), {"fazercards": "cat/card"})
+        for text in ("Убрать позицию", "fazercards", "https://starvell.com/offers/lot2"):
+            click(text)
+        self.assertFalse(self.flow.mappings("lot2"))
+
+    async def test_catalog_binding_for_all_three_suppliers(self):
+        async def click(text, sender=123):
+            return await self.admin.receive({"message": {"from": {"id": sender}, "chat": {"type": "private", "id": 123},
+                                                         "text": text}})
+        for provider in self.providers:
+            with self.subTest(provider=provider):
+                for value in ("Поставщики", "Связать позицию", provider, "https://starvell.com/offers/roblox-50"):
+                    await click(value)
+                self.assertIsNone(await click("Roblox", sender=789))
+                _, buttons = await click("Roblox")
+                if provider != "dpgame":
+                    await click(buttons[0][0])
+                _, buttons = await click("50")
+                self.assertIn("50 Robux", buttons[0][0])
+                self.assertNotIn("500 Robux", str(buttons))
+                preview, _ = await click(buttons[0][0])
+                self.assertIn("roblox-50", preview)
+                self.assertNotIn(provider, self.flow.mappings("roblox-50"))
+                await click("Подтвердить привязку")
+        self.assertEqual(self.flow.mappings("roblox-50"), self.skus)
+        self.assertFalse(self.charges)
+        labels = [r[0] for r in self.store.db.execute("SELECT label FROM supplier_items WHERE offer='roblox-50'")]
+        self.assertTrue(all("50 Robux" in label for label in labels))
