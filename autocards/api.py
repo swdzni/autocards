@@ -37,6 +37,14 @@ class Http:
                         delay = 60
                     self.cooldown = time.monotonic() + max(1, delay)
                 if not 200 <= response.status < 300:
+                    if self.name == "Telegram" and endpoint == "editMessageText" and response.status == 400:
+                        # Telegram reports an already-applied edit as HTTP 400 on replay.
+                        try:
+                            detail = await response.json()
+                            if "message is not modified" in str(detail.get("description", "")).lower():
+                                return {"ok": True}
+                        except (ValueError, aiohttp.ContentTypeError):
+                            pass
                     reason = None
                     if self.name == "Starvell" and response.status == 403 and response.content_type == "application/json":
                         try:
@@ -197,7 +205,12 @@ class Telegram:
         payload = {"chat_id": self.owner, "text": text}
         if buttons:
             payload["reply_markup"] = {"inline_keyboard": buttons}
-        await self.http.call("sendMessage", payload)
+        result = await self.http.call("sendMessage", payload)
+        return result["result"]["message_id"]
+
+    async def edit_card(self, message_id, text):
+        await self.http.call("editMessageText", {"chat_id": self.owner, "message_id": message_id,
+                             "text": text, "reply_markup": {"inline_keyboard": []}})
 
     async def acknowledge(self, query_id, text):
         await self.http.call("answerCallbackQuery", {"callback_query_id": query_id, "text": text})

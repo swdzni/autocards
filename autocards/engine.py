@@ -68,6 +68,7 @@ class Engine:
             raise ContractError("Файл состояния принадлежит другому аккаунту Starvell")
         self.store.put("seller", seller)
         self.seller, self.public = seller, public
+        logging.info("Starvell: сессия продавца подтверждена")
 
     async def once(self, key, operation, *, single_request=True):
         if not self.store.reserve(key):
@@ -84,6 +85,12 @@ class Engine:
             logging.error("Требуется проверка операции %s: %s", key, type(exc).__name__)
             return False
         self.store.complete(key)
+        action, _, event_id = key.partition("/")
+        labels = {"order": "Уведомление о заказе отправлено", "call": "Вызов продавца отправлен",
+                  "message": "Ответ на команду отправлен", "review": "Ответ на отзыв опубликован",
+                  "supplier-offers": "Цены отправлены владельцу", "supplier-hold": "Владелец уведомлён о проверке закупки",
+                  "plugin": "Плагин обработал заказ"}
+        logging.info("%s · %s", labels.get(action, action), event_id)
         return True
 
     async def details(self, oid):
@@ -93,6 +100,8 @@ class Engine:
         return order
 
     async def accept(self, order):
+        if not self.store.is_bound(order.offer):
+            return
         notice = order.render("Заказ #{order}\nПокупатель: {buyer}\nГруппа: {group}\nТовар: {product}\n"
                               "К получению до вывода: {proceeds}", 4096)
         await self.once(f"order/{order.id}", lambda: self.telegram.send(notice))
@@ -113,17 +122,26 @@ class Engine:
     async def sales(self):
         raw = await self.api.orders(status="CREATED")
         orders = {}
+        chat_orders = {}
+        all_commands = self.store.get("command_scope", "all") == "all"
         for item in raw:
             try:
                 oid = identifier(item.get("id"))
+                offer = item.get("offerPublicId")
+                if offer and not all_commands and not self.store.is_bound(str(offer)):
+                    continue
                 has_buyer = item.get("buyer") or item.get("user")
-                if not has_buyer or any(item.get(k) is None for k in ("buyerId", "sellerId", "createdAt", "offerDetails")):
+                if not offer or not has_buyer or any(item.get(k) is None for k in ("buyerId", "sellerId", "createdAt", "offerDetails")):
                     order = await self.details(oid)
                 else:
                     order = Order.parse(item, self.seller)
                 if order.status == "CREATED":
-                    orders[order.id] = order
-                    self.store.opening(order.id, order.paid or time.time())
+                    bound = self.store.is_bound(order.offer)
+                    if bound:
+                        orders[order.id] = order
+                    if bound or all_commands:
+                        chat_orders[order.id] = order
+                        self.store.opening(order.id, order.paid or time.time())
             except (ContractError, ApiError) as exc:
                 logging.error("Чтение заказа %s: %s", item.get("id", "?"), exc)
         for oid in self.workers.keys() - orders.keys():
@@ -132,11 +150,12 @@ class Engine:
             self.workers[oid] = OrderWorker(oid)
         self.active = orders
         # Order actors have separate immutable contexts. Read a shared buyer chat once.
-        await asyncio.gather(isolated("Чаты", self.dispatch_chats(orders)),
+        await asyncio.gather(isolated("Чаты", self.dispatch_chats(chat_orders)),
                              *(isolated(f"Заказ {o.id}", self.workers[o.id].submit(self.accept, o)) for o in orders.values()))
 
         if self.fulfillment:
             await self.fulfillment.reconcile(orders)
+        return f"отслеживаемых заказов: {len(orders)}"
 
     async def dispatch_chats(self, orders):
         chat_map = await self.api.chats(self.seller) if any(not o.chat for o in orders.values()) else {}
@@ -202,12 +221,20 @@ class Engine:
                     ref = parts[1][1:] if len(parts) == 2 else None
                     order = await self.route(group, message, ref)
                     if order:
-                        await self.workers[order.id].submit(self.reply, order, message["id"], name, commands[name])
+                        worker = self.workers.get(order.id)
+                        if worker:
+                            await worker.submit(self.reply, order, message["id"], name, commands[name])
+                        else:
+                            # "All listings" applies to commands independently of sales tracking.
+                            await self.reply(order, message["id"], name, commands[name])
             self.store.put(key, message["id"])
 
     async def reply(self, order, mid, command, template):
         current = await self.details(order.id)
         if current.status != "CREATED" or current.buyer_id != order.buyer_id or (current.chat and current.chat != order.chat):
+            return
+        if not self.store.allows_reply("command_scope", current.offer):
+            logging.info("Команда %s пропущена: заказ %s без привязки объявления", command, current.id)
             return
         try:
             text = order.render(template, 2048)
@@ -231,6 +258,10 @@ class Engine:
         order = await self.details(oid)
         if order.status not in {"CREATED", "COMPLETED"}:
             return
+        if not self.store.allows_reply("review_scope", order.offer):
+            self.store.skip(key)
+            logging.info("Отзыв %s пропущен: заказ %s без привязки объявления", rid, oid)
+            return
         text = order.render(self.store.get("review"), 1000)
         await self.once(key, lambda: self.api.review_reply(rid, text))
 
@@ -238,8 +269,10 @@ class Engine:
         cutoff = float(self.store.get("reviews_since", self.start))
         latest = cutoff
         valid = True
+        scanned = 0
         async for page in self.api.pages("/reviews/list", "reviews", {"filter": {"recipientPublicId": self.public}},
                                          30, 600, nested=True):
+            scanned += len(page)
             reached = False
             for review in page:
                 created = instant(review.get("createdAt"))
@@ -253,6 +286,7 @@ class Engine:
                 break
         if valid:
             self.store.put("reviews_since", latest)
+        return f"просмотрено отзывов: {scanned}"
 
     async def run(self, interval):
         while self.seller is None:
@@ -260,7 +294,12 @@ class Engine:
             if self.seller is None:
                 await asyncio.sleep(interval)
         async def poll(label, operation):
+            next_report = 0
             while True:
-                await isolated(label, operation())
+                summary = await isolated(label, operation())
+                now = time.monotonic()
+                if summary is not False and now >= next_report:
+                    logging.info("%s: %s", label, summary)
+                    next_report = now + 60
                 await asyncio.sleep(interval)
         await asyncio.gather(poll("Продажи", self.sales), poll("Отзывы", self.reviews))

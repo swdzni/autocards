@@ -20,11 +20,16 @@ class Store:
                 stage TEXT NOT NULL DEFAULT 'offers', options TEXT NOT NULL DEFAULT '{}',
                 revision INTEGER NOT NULL DEFAULT 0, provider TEXT, remote TEXT, delivery TEXT,
                 sent INTEGER NOT NULL DEFAULT 0, reason TEXT);
+            CREATE TABLE IF NOT EXISTS purchase_cards (
+                message_id INTEGER PRIMARY KEY, job INTEGER NOT NULL, title TEXT NOT NULL, shown TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS cards_by_job ON purchase_cards(job);
             CREATE TABLE IF NOT EXISTS actions (name TEXT PRIMARY KEY, status TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS openings (id TEXT PRIMARY KEY, since REAL NOT NULL);
             INSERT OR IGNORE INTO commands VALUES ('!позвать','Продавцу передан ваш вызов по заказу #{order}.');
             INSERT OR IGNORE INTO settings VALUES ('review','Спасибо за покупку! {date} вы приобрели «{product}».');
         """)
+        if "receipt_title" not in {r[1] for r in self.db.execute("PRAGMA table_info(purchases)")}:
+            self.db.execute("ALTER TABLE purchases ADD COLUMN receipt_title TEXT")
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(supplier_items)")}
         if "label" not in columns:
             self.db.execute("ALTER TABLE supplier_items ADD COLUMN label TEXT NOT NULL DEFAULT ''")
@@ -36,6 +41,14 @@ class Store:
 
     def put(self, name, value):
         self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (name, str(value)))
+
+    def allows_reply(self, scope_key, offer):
+        return self.get(scope_key, "all") == "all" or self.is_bound(offer)
+
+    def is_bound(self, offer):
+        return bool(self.db.execute("""SELECT EXISTS(SELECT 1 FROM bindings WHERE offer=?)
+                                           OR EXISTS(SELECT 1 FROM supplier_items WHERE offer=?)""",
+                                    (offer, offer)).fetchone()[0])
 
     def commands(self):
         return dict(self.db.execute("SELECT name,template FROM commands ORDER BY name"))
@@ -61,6 +74,9 @@ class Store:
 
     def reserve(self, name):
         return self.db.execute("INSERT OR IGNORE INTO actions VALUES (?,'pending')", (name,)).rowcount == 1
+
+    def skip(self, name):
+        self.db.execute("INSERT OR IGNORE INTO actions VALUES (?,'skipped')", (name,))
 
     def complete(self, name):
         self.db.execute("UPDATE actions SET status='done' WHERE name=?", (name,))

@@ -81,7 +81,8 @@ async def run(check, check_suppliers=False):
             try:
                 engine = Engine(api, tg, store, discover())
                 engine.fulfillment = Fulfillment(engine, configured(session))
-                logging.info("Запуск опроса Starvell и Telegram")
+                logging.info("Запуск опроса Starvell и Telegram. Интервал Starvell: %s с. Поставщики: %s",
+                             interval, ", ".join(sorted(engine.fulfillment.providers)) or "нет подключённых")
                 if store.unresolved():
                     logging.warning("Есть неподтверждённые операции. Откройте «Проверить отправки»")
                 await asyncio.gather(engine.run(interval), Admin(tg, engine).run())

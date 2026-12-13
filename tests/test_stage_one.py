@@ -126,6 +126,7 @@ class StageOne(unittest.IsolatedAsyncioTestCase):
         return web.json_response(data)
 
     async def test_chat_boundaries_and_same_buyer(self):
+        self.store.bind("lot-A1", "demo")
         self.orders.extend([sale("two", "A2"), sale("three", "B1", 3)])
         self.messages = [message("early", 1), paid("one", 3), paid("two", 4), paid("three", 4, 3),
                          message("ambiguous", 5), message("unknown", 6, "!новая"),
@@ -142,6 +143,22 @@ class StageOne(unittest.IsolatedAsyncioTestCase):
         await self.engine.sales()
         self.assertEqual(self.sent[-1]["replyToMessageId"], "remaining")
         self.assertEqual(len(self.sent), 3)
+
+    async def test_tracks_only_bound_sales_and_drops_unbound_workers(self):
+        self.orders.extend([sale("two", "A2"), sale("three", "B1", 3)])
+        await self.engine.sales()
+        self.assertFalse(self.engine.active or self.engine.workers or self.telegram_sent)
+        self.store.bind("lot-A1", "module")
+        self.store.db.execute("INSERT INTO supplier_items(offer,provider,sku) VALUES ('lot-B1','dpgame','269')")
+        await self.engine.sales()
+        self.assertEqual(self.engine.active.keys(), {"one", "three"})
+        self.assertEqual(self.engine.workers.keys(), {"one", "three"})
+        self.assertEqual(len(self.telegram_sent), 2)
+        self.store.bind("lot-A1", "module", remove=True)
+        await self.engine.sales()
+        self.assertEqual(self.engine.active.keys(), {"three"})
+        self.assertEqual(self.engine.workers.keys(), {"three"})
+        self.assertEqual(len(self.telegram_sent), 2)
 
     async def test_inactive_overlap_during_downtime(self):
         self.orders.append(sale("two", "A2", status="COMPLETED") | {"completedAt": at(10)})
@@ -203,23 +220,53 @@ class StageOne(unittest.IsolatedAsyncioTestCase):
         await self.engine.sales()
         self.assertEqual([m["replyToMessageId"] for m in self.sent], ["valid"])
 
+    async def test_reply_scopes(self):
+        admin = Admin(self.tg, self.engine)
+        def click(text):
+            return admin.handle({"message": {"chat": {"type": "private", "id": 42}, "from": {"id": 42}, "text": text}})
+        for t in ("Автоответы", "Где отвечать", "Команды в чате", "Только привязанные"):
+            click(t)
+        self.messages.append(message("m1", 5))
+        await self.engine.sales()
+        self.assertFalse(self.sent)
+        self.assertIsNone(self.store.status("call/m1"))
+        await self.engine.review({"id": "r1", "orderId": "one"})
+        self.assertEqual(len(self.review_sent), 1)
+        for t in ("Ответы на отзывы", "Только привязанные"):
+            click(t)
+        await self.engine.review({"id": "r2", "orderId": "one"})
+        self.assertEqual(len(self.review_sent), 1)
+        self.store.db.execute("INSERT INTO supplier_items(offer,provider,sku) VALUES ('lot-A1','dpgame','269')")
+        self.messages.append(message("m2", 6))
+        with self.assertLogs(level="INFO") as logs:
+            await self.engine.sales()
+        self.assertTrue(any("Ответ на команду отправлен" in line for line in logs.output))
+        self.assertEqual(self.sent[-1]["replyToMessageId"], "m2")
+        self.store.db.execute("DELETE FROM supplier_items")
+        self.store.bind("lot-A1", "module")
+        await self.engine.review({"id": "r3", "orderId": "one"})
+        await self.engine.review({"id": "r2", "orderId": "one"})
+        self.assertEqual([r["reviewId"] for r in self.review_sent], ["r1", "r3"])
+        self.assertFalse(self.store.allows_reply("command_scope", None))
+
     async def test_menu(self):
         admin = Admin(self.tg, self.engine)
         def click(text, sender=42, kind="private"):
             return admin.handle({"message": {"chat": {"type": kind, "id": 42}, "from": {"id": sender}, "text": text}})
         self.assertIsNone(click("Автоответы", sender=12))
         self.assertIsNone(click("Ответ на отзыв", kind="group"))
-        for t in ("/start", "Автоответы", "Добавить или изменить команду", "!ПРИВЕТ", "Привет {buyer}",
-                  "Ответ на отзыв", "Спасибо за {product}!", "Добавить или изменить команду", "!позвать", "Вызвал"):
+        for t in ("/start", "Автоответы", "Команды чата", "Добавить команду", "!ПРИВЕТ", "Привет {buyer}",
+                  "Автоответы", "Отзывы", "Изменить текст", "Спасибо за {product}!", "Автоответы", "Команды чата",
+                  "!позвать", "Изменить текст", "Вызвал"):
             click(t)
         self.assertEqual(self.store.commands()["!привет"], "Привет {buyer}")
         self.assertEqual(self.store.commands()["!позвать"], "Вызвал")
         self.assertEqual(self.store.get("review"), "Спасибо за {product}!")
         self.plugins["demo"] = AsyncMock()
-        for t in ("Плагины", "Привязать объявление", "demo", "https://starvell.com/offers/lot-A1"):
+        for t in ("Плагины", "Модуль demo", "Привязать объявление", "https://starvell.com/offers/lot-A1"):
             click(t)
         self.assertEqual(self.store.bindings(), [("lot-A1", "demo")])
-        for t in ("Отвязать объявление", "demo", "https://starvell.com/offers/lot-A1"):
+        for t in ("Отвязать объявление", "https://starvell.com/offers/lot-A1"):
             click(t)
         self.assertFalse(self.store.bindings())
         with self.assertRaises(ValueError):

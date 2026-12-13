@@ -1,5 +1,7 @@
+from decimal import Decimal, InvalidOperation
+
 from ...models import identifier
-from .base import CatalogEntry, FailedOrder, Receipt, Supplier, SupplierError, Unavailable, codes, total
+from .base import CatalogEntry, matches, FailedOrder, Receipt, Supplier, SupplierError, Unavailable, codes, total
 
 
 class DPGame(Supplier):
@@ -22,6 +24,16 @@ class DPGame(Supplier):
     async def check(self):
         await self.data("GET", "/profile/me")
 
+    async def balance(self):
+        profile = await self.data("GET", "/profile/me")
+        try:
+            amount = Decimal(str(profile["user"]["balance"]))
+            if amount.is_finite():
+                return amount
+        except (InvalidOperation, TypeError, KeyError):
+            pass
+        raise SupplierError("DPGame вернул некорректный баланс")
+
     async def search(self, query):
         found = {}
         offset = 0
@@ -34,7 +46,8 @@ class DPGame(Supplier):
                 region = (row.get("region") or {}).get("name_en")
                 name = " · ".join(filter(None, ((row.get("category") or {}).get("name"), row["name"], region)))
                 sku = identifier(row["id"])
-                found[sku] = CatalogEntry(sku, name)
+                if matches(name, query):
+                    found[sku] = CatalogEntry(sku, name)
             offset += len(rows)
             if not rows or offset >= data["total"]:
                 return list(found.values())

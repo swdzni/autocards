@@ -16,7 +16,7 @@ from autocards.engine import Engine
 from autocards.fulfillment import Fulfillment
 from autocards.models import Order
 from autocards.plugins.suppliers import AppRoute, DPGame, FazerCards
-from autocards.plugins.suppliers.base import Unavailable
+from autocards.plugins.suppliers.base import CatalogEntry, SupplierError, Unavailable
 from autocards.store import Store
 
 
@@ -43,6 +43,7 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.api = AsyncMock()
         self.tg = AsyncMock()
         self.tg.owner = 123
+        self.tg.offer.return_value = 555
         self.api.chats.return_value = {"user2": {"c2"}}
         self.price = "9.875"
         self.stock = 2
@@ -74,7 +75,7 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
             self.reads.append((path, dict(request.query)))
         position = {"id": 42, "price": self.price, "products_available": self.stock, "fulfillment_type": "auto"}
         if path == "/api/store/catalog":
-            self.assertEqual(request.query["q"], "Roblox")
+            self.assertIn(request.query["q"], ("Roblox", "50"))
             rows = [{"id": n, "name": f"{amount} Robux", "category": {"name": "Roblox"},
                      "region": {"name_en": "Global"}} for n, amount in [(42, 50), (43, 500)]]
             data = {"success": True, "positions": rows, "total": len(rows)}
@@ -83,6 +84,8 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
                     "meta": {"has_more": False}}
         elif path == "/api/v1/services":
             data = {"statusCode": 0, "data": {"items": [{"type": "voucher", "id": "steam", "name": "Roblox Global"}]}}
+        elif path == "/api/profile/me":
+            data = {"success": True, "user": {"balance": "12.375"}}
         elif path == "/api/store/positions/42":
             data = {"success": True, "position": position}
         elif path == "/api/store/positions/purchase":
@@ -255,15 +258,15 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
     async def test_supplier_menu(self):
         def click(text):
             return self.admin.handle({"message": {"from": {"id": 123}, "chat": {"type": "private", "id": 123}, "text": text}})
-        for text in ("Поставщики", "Связать позицию", "fazercards", "https://starvell.com/offers/lot2 cat/card",
-                     "Основной поставщик", "fazercards", "Режим выдачи", "Авто у основного",
+        for text in ("Плагины", "FazerCards", "Привязать объявление", "https://starvell.com/offers/lot2 cat/card", "Подтвердить привязку",
+                     "Настройки выдачи", "Основной поставщик", "FazerCards", "Режим выдачи", "Авто у основного",
                      "Инструкция покупателю", "Отзыв для {order}"):
             click(text)
         self.assertEqual(self.store.get("default_supplier"), "fazercards")
         self.assertEqual(self.store.get("supplier_mode"), "auto")
         self.assertEqual(self.store.get("instruction"), "Отзыв для {order}")
         self.assertEqual(self.flow.mappings("lot2"), {"fazercards": "cat/card"})
-        for text in ("Убрать позицию", "fazercards", "https://starvell.com/offers/lot2"):
+        for text in ("Плагины", "FazerCards", "Отвязать объявление", "https://starvell.com/offers/lot2"):
             click(text)
         self.assertFalse(self.flow.mappings("lot2"))
 
@@ -273,7 +276,7 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
                                                          "text": text}})
         for provider in self.providers:
             with self.subTest(provider=provider):
-                for value in ("Поставщики", "Связать позицию", provider, "https://starvell.com/offers/roblox-50"):
+                for value in ("Плагины", {"dpgame":"DPGame", "fazercards":"FazerCards", "approute":"AppRoute"}[provider], "Привязать объявление", "https://starvell.com/offers/roblox-50"):
                     await click(value)
                 self.assertIsNone(await click("Roblox", sender=789))
                 _, buttons = await click("Roblox")
@@ -284,9 +287,182 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("500 Robux", str(buttons))
                 preview, _ = await click(buttons[0][0])
                 self.assertIn("roblox-50", preview)
+                self.assertIn("Закупка 1 кода: 9,875 USD", preview)
+                if provider == "dpgame":
+                    self.assertIn("Баланс DPGame: 12,375 USD", preview)
+                    self.assertIn("После покупки 1 кода останется: 2,5 USD", preview)
+                    self.price = "15"
+                    updated, _ = await click("Обновить данные")
+                    self.assertIn("не хватает: 2,625 USD", updated)
+                    self.price = "9.875"
                 self.assertNotIn(provider, self.flow.mappings("roblox-50"))
                 await click("Подтвердить привязку")
         self.assertEqual(self.flow.mappings("roblox-50"), self.skus)
         self.assertFalse(self.charges)
         labels = [r[0] for r in self.store.db.execute("SELECT label FROM supplier_items WHERE offer='roblox-50'")]
         self.assertTrue(all("50 Robux" in label for label in labels))
+
+    async def owner_menu(self, text):
+        return await self.admin.receive({"message": {"from": {"id": 123}, "chat": {"type": "private", "id": 123},
+                                                     "text": text}})
+
+    async def test_listing_directory_and_bulk_binding(self):
+        click = self.owner_menu
+        self.store.bind("lot1", "demo")
+        self.store.bind("module-only", "demo")
+        text, buttons = await click("Объявления")
+        self.assertIn("Отслеживаемые объявления: 2", text)
+        text, _ = await click(buttons[0][0])
+        for line in ("lot1", "Модуль demo — привязан", "DPGame", "AppRoute", "FazerCards"):
+            self.assertIn(line, text)
+        await click("Объявления")
+        await click("Добавить объявление")
+        await click("https://starvell.com/offers/cart50")
+        await click("Подобрать товары")
+        text, buttons = await click("Roblox / 50 Robux Global")
+        self.assertEqual(text.count("50 Robux"), 3)
+        self.assertNotIn("500 Robux", text)
+        self.assertEqual(text.count("9,875 USD"), 3)
+        self.assertIn("Баланс DPGame: 12,375 USD", text)
+        self.assertFalse(self.store.is_bound("cart50"))
+        await click("Привязать найденные")
+        self.assertEqual(self.flow.mappings("cart50"), self.skus)
+        self.store.db.close()
+        self.boot()
+        text, buttons = await click("Объявления")
+        self.assertIn("Отслеживаемые объявления: 3", text)
+        await click(buttons[0][0])
+        await click("FazerCards")
+        await click("Удалить привязку")
+        await click("К объявлению")
+        self.assertEqual(self.flow.mappings("cart50"), self.skus)
+        await click("FazerCards")
+        await click("Удалить привязку")
+        await click("Да, удалить")
+        self.assertEqual(set(self.flow.mappings("cart50")), {"approute", "dpgame"})
+        await click("Подобрать товары")
+        text, _ = await click("Roblox / 50 Robux Global")
+        self.assertIn("FazerCards", text)
+        self.assertNotIn("AppRoute", text)
+        self.assertNotIn("DPGame", text)
+        await click("Привязать найденные")
+        self.assertEqual(self.flow.mappings("cart50"), self.skus)
+        await click("FazerCards")
+        await click("Заменить товар")
+        _, categories = await click("Roblox")
+        _, variants = await click(categories[0][0])
+        await click(variants[1][0])
+        await click("Подтвердить привязку")
+        self.assertEqual(self.flow.mappings("cart50"), self.skus | {"fazercards": "steam/card-500"})
+        self.assertFalse(self.charges)
+
+    async def test_listing_partial_matches_and_removing_last_binding(self):
+        click = self.owner_menu
+        for value in ("Объявления", "Добавить объявление", "https://starvell.com/offers/cart50", "Подобрать товары"):
+            await click(value)
+        self.providers["dpgame"].search = AsyncMock(return_value=[
+            CatalogEntry("11", "Roblox · 50 Robux · Russia"), CatalogEntry("12", "Roblox · 50.5 Robux · US")])
+        self.providers["fazercards"].search = AsyncMock(side_effect=SupplierError("offline"))
+        text, buttons = await click("Roblox / 50 Robux US")
+        self.assertNotIn(["Привязать найденные"], buttons)
+        self.assertIn("каталог недоступен", text)
+        self.assertFalse(self.store.is_bound("cart50"))
+        self.providers["dpgame"].search.return_value = [
+            CatalogEntry("11", "Roblox · 50 Robux · Global"), CatalogEntry("12", "Roblox · 50 Robux · Global")]
+        await click("Изменить запрос")
+        text, _ = await click("Roblox / 50 Robux Global")
+        self.assertIn("несколько вариантов", text)
+        await click("Привязать найденные")
+        self.assertEqual(self.flow.mappings("cart50"), {"approute": "steam/us"})
+        await click("AppRoute")
+        await click("Удалить привязку")
+        await click("Да, удалить")
+        self.assertFalse(self.store.is_bound("cart50"))
+        text, buttons = await click("Объявления")
+        self.assertIn("Отслеживаемые объявления: 1", text)
+        self.assertNotIn("cart50", str(buttons))
+        self.assertFalse(self.charges)
+
+    async def test_unconfigured_plugin_card(self):
+        del self.providers["approute"]
+        def click(text):
+            return self.admin.handle({"message": {"from": {"id": 123}, "chat": {"type": "private", "id": 123}, "text": text}})
+        _, buttons = click("Плагины")
+        self.assertIn(["DPGame"], buttons)
+        self.assertIn(["AppRoute · не подключён"], buttons)
+        text, actions = click("AppRoute · не подключён")
+        self.assertIn("APPROUTE_API_KEY", text)
+        self.assertNotIn(["Привязать объявление"], actions)
+        self.assertIn(["Отвязать объявление"], actions)
+        self.assertNotIn("lot-A1", text)
+
+    async def test_unbinding_retires_selection_and_rebinding_requires_new_quote(self):
+        old_token = await self.select("dpgame")
+        self.store.db.execute("DELETE FROM supplier_items")
+        await self.flow.reconcile({})
+        self.assertEqual(self.flow.row("sale1")["stage"], "unbound")
+        self.store.db.execute("INSERT INTO supplier_items(offer,provider,sku) VALUES ('lot1','dpgame','42')")
+        await self.engine.accept(self.order)
+        self.flow.choose(old_token)
+        self.assertEqual(self.flow.row("sale1")["stage"], "offers")
+        self.assertFalse(self.charges)
+
+    async def test_unbinding_after_charge_surfaces_order_for_review(self):
+        await self.select("fazercards")
+        await self.engine.accept(self.order)
+        self.assertEqual(self.flow.row("sale1")["stage"], "waiting")
+        self.store.db.execute("DELETE FROM supplier_items")
+        await self.flow.reconcile({})
+        self.assertEqual(self.flow.row("sale1")["stage"], "hold")
+        self.assertEqual(len(self.charges), 1)
+
+    async def test_offer_card_updates_through_restart(self):
+        await self.select("fazercards")
+        await self.engine.accept(self.order)
+        await self.flow.reconcile({self.order.id})
+        mid, text = self.tg.edit_card.await_args.args
+        self.assertEqual(mid, 555)
+        self.assertIn("Ожидаем коды", text)
+        self.store.db.close()
+        self.boot()
+        await self.engine.accept(self.order)
+        self.tg.edit_card.side_effect = [ApiError("Telegram", "editMessageText", 502), None]
+        await self.flow.reconcile(set())
+        await self.flow.reconcile(set())
+        await self.flow.reconcile(set())
+        self.assertEqual(self.tg.edit_card.await_count, 3)
+        mid, text = self.tg.edit_card.await_args.args
+        self.assertEqual(mid, 555)
+        for label in ("#A1", "Успешная выдача", "2 из 2"):
+            self.assertIn(label, text)
+        self.assertNotIn("fz1", text)
+        self.assertEqual(len(self.charges), 1)
+        self.assertEqual(self.api.paced.await_count, 2)
+
+    async def test_click_on_completed_legacy_card(self):
+        token = await self.select("dpgame")
+        await self.engine.accept(self.order)
+        self.store.db.execute("DELETE FROM purchase_cards")
+        self.store.db.execute("UPDATE purchases SET receipt_title=NULL")
+        callback = {"id": "legacy", "from": {"id": 123}, "data": token,
+                    "message": {"chat": {"type": "private", "id": 123}, "message_id": 88,
+                                "text": "#A1 · Alice\nВыберите поставщика. Цена в USD за весь заказ."}}
+        await self.admin.callback(callback)
+        await self.flow.reconcile(set())
+        mid, text = self.tg.edit_card.await_args.args
+        self.assertEqual(mid, 88)
+        self.assertIn("Успешная выдача", text)
+        self.assertNotIn("Выберите поставщика", text)
+        self.assertEqual(len(self.charges), 1)
+        self.assertEqual(self.api.paced.await_count, 2)
+
+    async def test_auto_delivery_receipt_without_card(self):
+        self.store.put("supplier_mode", "auto")
+        self.store.put("default_supplier", "dpgame")
+        await self.engine.accept(self.order)
+        self.tg.send.reset_mock()
+        await self.flow.reconcile(set())
+        await self.flow.reconcile(set())
+        self.tg.send.assert_awaited_once()
+        self.assertIn("Успешная выдача", self.tg.send.await_args.args[0])
+        self.assertEqual(len(self.charges), 1)
