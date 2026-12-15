@@ -129,10 +129,13 @@ class OrderMenu:
             if item.get(field):
                 lines.append(f"{label} · {item[field]}")
         lines.extend(["", f'Поставщик · {item["brand"]}', f'Кодов отправлено · {item["sent"]} из {item["quantity"]}', ""])
-        for field, label in (("gross", "Оплата"), ("fees", "Удержано"), ("credit", "К зачислению"),
+        fee_label = "Комиссии покупателя" if marketplace(oid) == "Starvell" else "Удержано"
+        for field, label in (("gross", "Оплата"), ("fees", fee_label), ("credit", "К зачислению"),
                              ("cost", "Закупка"), ("profit", "Прибыль")):
             if item.get(field):
                 lines.append(f"{label} · {item[field]}")
+                if field == "credit" and item.get("payout"):
+                    lines.append(item["payout"])
             elif row[1] == "done" and field in ("credit", "cost", "profit"):
                 lines.append(f"{label} · нет данных")
         if item.get("note"):

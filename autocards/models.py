@@ -6,6 +6,8 @@ from string import Formatter
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from .starvell_pricing import payout_summary
+
 
 class ContractError(ValueError):
     """Unexpected marketplace response. Never include a raw response in this error."""
@@ -44,7 +46,7 @@ def marketplace(key):
 
 
 def validate_template(value, limit):
-    if not value.strip() or len(value) > limit:
+    if not value.strip() or len(value.encode("utf-16-le")) // 2 > limit:
         raise ValueError(f"Введите текст длиной от 1 до {limit} символов.")
     for _, field, spec, conversion in Formatter().parse(value):
         if field is not None and (field not in Order.fields or spec or conversion):
@@ -76,7 +78,10 @@ class Order:
 
     def payment_summary(self):
         if self.platform != "GGsel":
-            return "К получению до вывода: " + self.values()["proceeds"]
+            line = "К получению до вывода: " + self.values()["proceeds"]
+            if self.revenue is not None:
+                line += "\n" + payout_summary(self.revenue)
+            return line
         lines = []
         unit = "₽" if self.currency == "RUB" else self.currency
         if self.gross is not None:
@@ -103,39 +108,52 @@ class Order:
 
     @classmethod
     def parse(cls, raw, seller):
-        if identifier(raw.get("sellerId"), "sellerId") != seller:
-            raise ContractError("Заказ принадлежит другому продавцу")
+        # Seller API only returns the authenticated seller's sales. Buyer IDs are public IDs.
         status = raw.get("status")
         if status not in {"CREATED", "COMPLETED", "REFUND", "PRE_CREATED", "FAILED"}:
             raise ContractError("Неизвестный статус заказа")
-        buyer_id = identifier(raw.get("buyerId"), "buyerId")
-        buyer = raw.get("buyer") or raw.get("user") or {}
-        if str(buyer.get("id")) != buyer_id:
-            buyer = {}
-        details = raw.get("offerDetails") or {}
-        game = (details.get("game") or {}).get("name")
-        category = (details.get("category") or {}).get("name")
-        title = ((details.get("descriptions") or {}).get("rus") or {}).get("briefDescription")
+        buyer = raw.get("buyer") if isinstance(raw.get("buyer"), dict) else {}
+        buyer_id = identifier(buyer.get("publicId"), "buyer.publicId")
+        if not seller or buyer_id == seller:
+            raise ContractError("Не удалось подтвердить участников сделки Starvell")
+        details = raw.get("offerDetails")
+        if not isinstance(details, dict):
+            details = {}
+        # offerDetails is an untyped snapshot in Seller API.
+        def label(*keys):
+            value = details
+            for key in keys:
+                if not isinstance(value, dict):
+                    return None
+                value = value.get(key)
+            return value if isinstance(value, str) else None
+
+        game = label("game", "name")
+        category = label("category", "name")
+        title = label("descriptions", "rus", "briefDescription") or label("briefDescription")
         amount = raw.get("basePrice")
         # Starvell displays basePrice to the seller in kopecks, including quantity.
         if amount is not None and not re.fullmatch(r"[0-9]+", str(amount)):
             raise ContractError("Неожиданный формат basePrice")
         oid = identifier(raw.get("id"))
-        chat = raw.get("chatId") or (raw.get("chat") or {}).get("id")
+        gross = raw.get("totalPrice")
+        paid = raw.get("paidAt")
         end = raw.get("refundedAt") or raw.get("completedAt")
         if not end and status in {"COMPLETED", "REFUND", "FAILED"}:
             end = raw.get("updatedAt")
         return cls(oid, str(raw.get("shortId") or oid), buyer_id, buyer.get("username") or buyer_id,
                    " / ".join(filter(None, (game, category))) or "—",
-                   title or (details.get("subCategory") or {}).get("name") or category or "—",
+                   title or label("subCategory", "name") or category or "—",
                    identifier(raw["offerPublicId"]) if raw.get("offerPublicId") else None,
                    int(amount) if amount is not None else None, instant(raw.get("createdAt")), status,
-                   identifier(chat) if chat else None, instant(raw["paidAt"]) if raw.get("paidAt") else None,
+                   None, instant(paid) if paid else None,
                    instant(end) if end else None,
                    raw.get("quantity") if type(raw.get("quantity")) is int and raw["quantity"] > 0 else None,
-                   not (raw.get("sellerCompletedAt") or raw.get("isSellerCompleted") or raw.get("dispute")
-                        or raw.get("refundRequest") or raw.get("deliveredGoods")
-                        or details.get("instantDelivery") or details.get("deliveredGoods")))
+                   bool(paid and raw.get("offerPublicId") and raw.get("deliveredGoods") == [])
+                   and all(field in raw and raw[field] is None
+                           for field in ("sellerCompletedAt", "dispute", "refundRequest"))
+                   and not (details.get("instantDelivery") or details.get("deliveredGoods")),
+                   gross=Decimal(gross) / 100 if type(gross) is int and gross >= 0 else None)
 
     def values(self):
         amount = self.revenue

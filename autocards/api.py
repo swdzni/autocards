@@ -1,8 +1,9 @@
 import asyncio
+from collections import defaultdict, deque
+import re
 from html import escape
 import json
 from decimal import Decimal, InvalidOperation
-import logging
 import time
 
 import aiohttp
@@ -12,6 +13,7 @@ from .models import ContractError, identifier, instant, Order
 
 class ApiError(RuntimeError):
     def __init__(self, service, method, status=None, reason=None):
+        self.code = None
         self.service = service
         self.method = method
         self.denied = status in (401, 403)
@@ -21,14 +23,7 @@ class ApiError(RuntimeError):
         self.status = status
 
 
-def missing_session(result):
-    if not isinstance(result, dict):
-        return False
-    return any(isinstance(item, dict) and item.get("code") == "SESSION_NOT_FOUND"
-               for item in (result, result.get("data"), result.get("error")))
-
-
-SESSION_HINT = "SESSION_NOT_FOUND — обновите STARVELL_SESSION в .env и перезапустите бота"
+KEY_HINT = "INVALID_API_KEY — обновите STARVELL_API_KEY в .env и перезапустите бота"
 
 
 class Http:
@@ -51,6 +46,36 @@ class Http:
                     except ValueError:
                         delay = 60
                     self.cooldown = time.monotonic() + max(1, delay)
+                if self.name == "Starvell":
+                    body = await response.read()
+                    try:
+                        result = json.loads(body) if body else None
+                    except ValueError:
+                        if 200 <= response.status < 300:
+                            raise
+                        result = None
+                    error = result.get("error") if isinstance(result, dict) else None
+                    if response.status != 200 or error is not None:
+                        error = error if isinstance(error, dict) else {}
+                        code = str(error.get("code", ""))
+                        if not re.fullmatch(r"[A-Z_0-9]{2,80}", code):
+                            code = ""
+                        delay = error.get("retryAfter")
+                        if response.status == 429 and isinstance(delay, (float, int)) and 0 < delay < 86400:
+                            self.cooldown = time.monotonic() + delay
+                        reason = (KEY_HINT if response.status == 401 else code or None)
+                        if code == "API_KEY_MISSING":
+                            reason = "API_KEY_MISSING — Starvell не получил заголовок X-Api-Key"
+                        if code == "ACCOUNT_IS_BANNED":
+                            reason = "ACCOUNT_IS_BANNED — аккаунт Starvell заблокирован"
+                        if code == "INTERNAL_ERROR" and re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", str(error.get("errorId", ""))):
+                            reason += " · " + str(error["errorId"])
+                        exc = ApiError(self.name, endpoint, response.status, reason)
+                        exc.code = code
+                        if code in ("CHAT_READ_ONLY", "USER_BLACKLISTED", "MESSAGE_BUTTONS_NOT_ALLOWED"):
+                            exc.denied = False
+                        raise exc
+                    return result
                 if not 200 <= response.status < 300:
                     if self.name == "Telegram" and endpoint == "editMessageText" and response.status == 400:
                         # Telegram reports an already-applied edit as HTTP 400 on replay.
@@ -60,21 +85,9 @@ class Http:
                                 return {"ok": True}
                         except (ValueError, aiohttp.ContentTypeError):
                             pass
-                    reason = None
-                    if self.name == "Starvell" and response.status in (401, 403):
-                        try:
-                            error = await response.json(content_type=None)
-                        except ValueError:
-                            error = None
-                        if missing_session(error):
-                            reason = SESSION_HINT
-                        else:
-                            reason = "проверьте STARVELL_SESSION и доступ к Starvell"
-                    raise ApiError(self.name, endpoint, response.status, reason)
+                    raise ApiError(self.name, endpoint, response.status)
                 body = await response.read()
                 result = json.loads(body) if body else None
-                if self.name == "Starvell" and missing_session(result):
-                    raise ApiError(self.name, endpoint, 403, SESSION_HINT)
                 if isinstance(result, dict) and (result.get("ok") is False or result.get("success") is False):
                     raise ApiError(self.name, endpoint)
                 return result
@@ -92,138 +105,169 @@ def rows(response, field):
 
 
 class Starvell:
-    def __init__(self, session, cookie):
-        self.http = Http(session, "Starvell", "https://starvell.com/api",
-                         {"Cookie": "session=" + cookie, "Origin": "https://starvell.com"})
-        self.limits = {}
+    """Seller API v1. Public IDs are scoped to the owner of the API key."""
+
+    limits = {"/v1/orders/list": 60, "/v1/chats/list": 90, "/v1/messages/list": 60,
+              "/v1/messages/send": 60, "/v1/offers/partial-update": 100,
+              "/v1/reviews/list": 60, "/v1/review-responses/create": 30}
+
+    def __init__(self, session, key):
+        self.http = Http(session, "Starvell", "https://api-seller.starvell.com", {"X-Api-Key": key})
+        self.windows = defaultdict(deque)
 
     async def paced(self, endpoint, payload):
-        # Reserve a separate time slot for each request before the first await.
-        slot = max(time.monotonic(), self.limits.get(endpoint, 0), self.http.cooldown)
-        self.limits[endpoint] = slot + 1.05
-        await asyncio.sleep(max(0, slot - time.monotonic()))
-        return await self.http.call(endpoint, payload)
+        window = self.windows[endpoint]
+        while True:
+            now = time.monotonic()
+            while window and now - window[0] >= 60:
+                window.popleft()
+            if len(window) < self.limits[endpoint] and self.http.cooldown <= now:
+                window.append(now)
+                break
+            await asyncio.sleep(max(self.http.cooldown, window[0]+60 if len(window) >= self.limits[endpoint] else 0) - now)
+        result = await self.http.call(endpoint, payload)
+        if endpoint == "/v1/messages/send":
+            if not isinstance(result, dict) or result.get("chatId") != payload["chatId"] or not result.get("id"):
+                raise ApiError("Starvell", endpoint, reason="нет подтверждения отправки в нужный чат")
+        return result
 
     async def profile(self):
-        data = await self.http.call("/profiles/me")
-        if not isinstance(data, dict) or data.get("isImitated"):
-            raise ContractError("Ожидался профиль владельца сессии")
-        user = data.get("user", data)
-        if not isinstance(user, dict):
-            raise ContractError("В профиле отсутствует объект user")
-        return identifier(user.get("id")), identifier(user.get("publicId"), "publicId")
+        data = await self.http.call("/v1/me")
+        if not isinstance(data, dict) or not data.get("username"):
+            raise ContractError("Не удалось подтвердить профиль продавца Starvell")
+        return identifier(data.get("publicId"), "publicId")
 
     async def check(self):
-        seller, public = await self.profile()
-        sales = rows(await self.http.call("/orders/list", {"filter": {"userType": "seller", "status": "CREATED"},
-                                                          "limit": 1, "offset": 0}), "orders")
-        reviews = rows(await self.http.call("/reviews/list", {"filter": {"recipientPublicId": public},
-                                                              "pagination": {"limit": 1, "offset": 0}}), "reviews")
-        if reviews:
-            identifier(reviews[0].get("id"))
-            instant(reviews[0].get("createdAt"))
-        if sales:
+        seller = await self.profile()
+        await self.payout_rate()
+        sales = await anext(self.pages("/v1/orders/list", {"status": "CREATED"}, 1, 10000))
+        await anext(self.pages("/v1/reviews/list", {}, 1, 600))
+        chats = await anext(self.pages("/v1/chats/list", {}, 1, 1200))
+        if sales and sales[0].get("buyer"):
             oid = identifier(sales[0].get("id"))
             order = Order.parse(await self.order(oid), seller)
             if order.id != oid:
                 raise ContractError("Не совпадает ID заказа в списке и карточке")
-            chats = {order.chat} if order.chat else (await self.chats(seller)).get(order.buyer_id, set())
-            if len(chats) != 1:
-                raise ContractError("Не удалось определить чат активного заказа")
-            page = await self.paced("/messages/list-v2", {"chatId": next(iter(chats)), "limit": 1})
-            rows(page, "items")
-            if not isinstance(page.get("hasMoreBefore"), bool):
-                raise ContractError("В истории сообщений отсутствует hasMoreBefore")
+        if chats:
+            await self.message_page(identifier(chats[0].get("id")), 1)
         return bool(sales)
 
-    async def pages(self, endpoint, field, params, limit, max_offset=None, nested=False):
+    async def pages(self, endpoint, params, limit, max_offset):
         offset = 0
         seen = set()
         while True:
-            page = {"offset": offset, "limit": limit}
-            payload = {**params, **({"pagination": page} if nested else page)}
-            items = rows(await self.http.call(endpoint, payload), field)
+            result = await self.paced(endpoint, {**params, "offset": offset, "limit": limit})
+            if not isinstance(result, dict) or type(result.get("hasMore")) is not bool:
+                raise ContractError(f"{endpoint}: отсутствует hasMore")
+            items = rows(result, "data")
             ids = {identifier(r.get("id")) for r in items}
-            if items and not ids - seen:
-                raise ContractError(f"{endpoint}: сервер повторил страницу")
+            if (items and not ids - seen) or (not items and result["hasMore"]):
+                raise ContractError(f"{endpoint}: сервер не продвигает страницу")
             seen.update(ids)
             yield items
-            if len(items) < limit:
+            if not result["hasMore"]:
                 return
             offset += len(items)
-            if max_offset is not None and offset > max_offset:
-                logging.warning("%s: достигнут предел пагинации API", endpoint)
-                return
+            if offset > max_offset:
+                raise ContractError(f"{endpoint}: достигнут предел пагинации API")
 
     async def orders(self, **filters):
         result = []
-        async for page in self.pages("/orders/list", "orders", {"filter": {"userType": "seller", **filters}}, 20):
+        async for page in self.pages("/v1/orders/list", filters, 200, 10000):
             result.extend(page)
         return result
 
-    async def listing_price(self, key):
-        data = await self.http.call(f"/offers/{identifier(key)}")
-        offer = data.get("offer", data)
-        if str(offer.get("publicId")) != key:
-            raise ContractError("Не совпадает объявление Starvell")
-        try:
-            price = Decimal(str(offer.get("price")))
-            if price.is_finite() and price > 0:
-                return price
-        except InvalidOperation:
-            pass
-        raise ContractError("Starvell не вернул цену продавца")
-
-    async def change_price(self, key, value):
-        await self.paced(f"/offers/{identifier(key)}/partial-update", {"price": format(value, "f")})
-
     async def order(self, oid):
-        result = await self.http.call("/orders/" + identifier(oid))
-        if not isinstance(result, dict):
-            raise ContractError("Ожидался объект заказа")
+        result = await self.http.call("/v1/orders/" + identifier(oid))
+        if not isinstance(result, dict) or result.get("id") != oid:
+            raise ContractError("Не удалось подтвердить номер заказа Starvell")
         return result
 
-    async def chats(self, seller):
+    async def change_price(self, key, value):
+        if not Decimal("0.001") <= value <= 200000:
+            raise ContractError("Цена Starvell вне допустимого диапазона")
+        response = await self.paced("/v1/offers/partial-update",
+                                    {"offerId": identifier(key), "price": format(value, "f")})
+        if response is not None:
+            raise ContractError("Неожиданный ответ на изменение цены Starvell")
+
+    async def payout_rate(self):
+        data = await self.http.call("/v1/exchange-rates/usdt-rub-payout")
+        try:
+            rate = Decimal(str(data.get("course")))
+            if rate.is_finite() and rate > 0:
+                return rate
+        except (AttributeError, InvalidOperation):
+            pass
+        raise ContractError("Starvell не вернул курс вывода USDT")
+
+    async def chats(self, seller, buyers=None):
         result = {}
-        async for page in self.pages("/chats/list-open-order", "chats", {"role": "SELLER"}, 50, 600):
+        async for page in self.pages("/v1/chats/list", {}, 50, 1200):
             for chat in page:
-                members = {identifier(p.get("id")) for p in chat.get("participants", [])}
+                participants = chat.get("participants") or []
+                if len(participants) != 2 or any(p.get("isOperator") for p in participants):
+                    continue
+                members = {identifier(p.get("publicId")) for p in participants}
                 if len(members) == 2 and seller in members:
                     buyer = (members - {seller}).pop()
                     result.setdefault(buyer, set()).add(identifier(chat.get("id")))
+            if buyers and buyers <= result.keys():
+                break
         return result
+
+    async def message_page(self, chat, limit, before=None):
+        payload = {"chatId": chat, "limit": limit}
+        if before:
+            payload["beforeId"] = before
+        page = await self.paced("/v1/messages/list", payload)
+        if not isinstance(page, dict) or type(page.get("hasMoreBefore")) is not bool:
+            raise ContractError("В истории сообщений отсутствует hasMoreBefore")
+        return rows(page, "data"), page["hasMoreBefore"]
 
     async def messages(self, chat, anchor, since):
         before = None
         found = {}
         cursors = set()
         while True:
-            payload = {"chatId": chat, "limit": 50}
-            if before:
-                payload["beforeId"] = before
-            page = await self.paced("/messages/list-v2", payload)
-            items = rows(page, "items")
-            reached = False
+            items, more = await self.message_page(chat, 50, before)
             for item in items:
                 mid = identifier(item.get("id"))
-                timestamp = instant(item.get("createdAt"))
-                if mid == anchor or timestamp < since:
-                    reached = True
+                if mid == anchor or instant(item.get("createdAt")) < since:
+                    more = False
                     break
                 found[mid] = item
-            if reached or not page["hasMoreBefore"]:
+            if not more:
                 break
-            before = identifier(page.get("nextCursor"), "nextCursor")
+            if not items:
+                raise ContractError("Пустая страница истории сообщений")
+            before = identifier(items[-1].get("id"))
             if before in cursors:
                 raise ContractError("Повтор курсора истории сообщений")
             cursors.add(before)
         return sorted(reversed(found.values()), key=lambda x: instant(x["createdAt"]))
 
     async def send(self, chat, mid, content):
-        await self.paced("/messages/send", {"chatId": chat, "replyToMessageId": mid, "content": content})
+        if not content.strip() or len(content.encode("utf-16-le")) // 2 > 1000:
+            raise ContractError("Сообщение Starvell должно содержать от 1 до 1000 символов")
+        payload = {"chatId": chat, "content": content}
+        if mid:
+            payload["replyToMessageId"] = mid
+        await self.paced("/v1/messages/send", payload)
+
+    def review_pages(self):
+        return self.pages("/v1/reviews/list", {}, 30, 600)
+
+    async def review_for_order(self, oid):
+        data = await self.http.call("/v1/reviews/by-order/" + identifier(oid))
+        if not isinstance(data, dict) or data.get("orderId") != oid or type(data.get("isHidden")) is not bool:
+            raise ContractError("Не удалось подтвердить отзыв Starvell")
+        return data
 
     async def review_reply(self, rid, content):
-        await self.http.call("/review-responses/create", {"reviewId": rid, "content": content})
+        data = await self.paced("/v1/review-responses/create", {"reviewId": rid, "content": content})
+        if not isinstance(data, dict) or data.get("reviewId") != rid or not data.get("id"):
+            raise ContractError("Нет подтверждения ответа на отзыв Starvell")
 
 
 class Telegram:

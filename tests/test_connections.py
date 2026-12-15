@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import AsyncMock
 
 from autocards.admin import Admin
-from autocards.api import ApiError, SESSION_HINT
+from autocards.api import ApiError, KEY_HINT
 from autocards.engine import Engine
 from autocards.store import Store
 
@@ -15,23 +15,23 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.tg = AsyncMock()
         self.tg.owner = 1
         self.api = AsyncMock()
-        self.api.profile.return_value = ("123", "public")
+        self.api.profile.return_value = "public"
         self.gg = AsyncMock()
         self.gg.seller = "9"
 
     async def test_invalid_starvell_exits_once_and_reports_missing_ggsel(self):
-        self.api.profile.side_effect = ApiError("Starvell", "/profiles/me", 403, SESSION_HINT)
+        self.api.profile.side_effect = ApiError("Starvell", "/v1/me", 401, KEY_HINT)
         engine = Engine(self.api, self.tg, self.store, {})
         with self.assertLogs(level="INFO") as logs:
             with self.assertRaisesRegex(ValueError, "Нет доступных площадок"):
                 await asyncio.wait_for(engine.run(60), timeout=1)
         self.api.profile.assert_awaited_once()
-        self.assertEqual(sum("SESSION_NOT_FOUND" in line for line in logs.output), 1)
+        self.assertEqual(sum("INVALID_API_KEY" in line for line in logs.output), 1)
         self.assertTrue(any("GGsel" in line and "GGSEL_API_KEY" in line for line in logs.output))
         self.api.orders.assert_not_awaited()
 
     async def test_ggsel_continues_and_is_visible_in_menu(self):
-        self.api.profile.side_effect = ApiError("Starvell", "/profiles/me", 403, SESSION_HINT)
+        self.api.profile.side_effect = ApiError("Starvell", "/v1/me", 401, KEY_HINT)
         engine = Engine(self.api, self.tg, self.store, {}, self.gg)
         self.store.bind("ggsel:23:1=3", "sample")
         self.gg.sales.return_value = {}
@@ -56,7 +56,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                 message = {"from": {"id": 1}, "chat": {"type": "private", "id": 1}, "text": value}
                 text, buttons = await admin.receive({"message": message})
                 self.assertIn("GGsel — подключён", text)
-                self.assertIn("SESSION_NOT_FOUND", text)
+                self.assertIn("INVALID_API_KEY", text)
                 if value == "/start":
                     self.assertIn("Площадки", str(buttons))
                 else:
@@ -79,7 +79,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
     async def test_rejected_ggsel_and_later_expired_starvell(self):
         self.gg.check_access.side_effect = ApiError("GGsel", "apilogin", 401)
         self.store.bind("active-lot", "sample")
-        self.api.orders.side_effect = ApiError("Starvell", "/orders/list", 403)
+        self.api.orders.side_effect = ApiError("Starvell", "/v1/orders/list", 403)
         engine = Engine(self.api, self.tg, self.store, {}, self.gg)
         engine.reviews = AsyncMock()
         with self.assertLogs(level="ERROR") as logs:
@@ -91,9 +91,9 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.api.orders.assert_awaited_once()
 
     async def test_transient_error_retries(self):
-        self.api.profile.side_effect = [ApiError("Starvell", "/profiles/me", 502), ("123", "public")]
+        self.api.profile.side_effect = [ApiError("Starvell", "/v1/me", 502), "public"]
         self.store.bind("active-lot", "sample")
-        self.api.orders.side_effect = ApiError("Starvell", "/orders/list", 401)
+        self.api.orders.side_effect = ApiError("Starvell", "/v1/orders/list", 401)
         engine = Engine(self.api, self.tg, self.store, {})
         with self.assertLogs(level="WARNING"):
             with self.assertRaisesRegex(ValueError, "Нет доступных площадок"):

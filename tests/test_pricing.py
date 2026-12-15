@@ -12,7 +12,7 @@ from autocards.api import Starvell, Telegram
 from autocards.engine import Engine
 from autocards.fulfillment import Fulfillment
 from autocards.ggsel import GGsel
-from autocards.models import ContractError
+from autocards.models import ContractError, Order
 from autocards.pricing import target_price
 from autocards.store import Store
 
@@ -32,7 +32,7 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
         self.tg.http.base = str(server.make_url("/tg/"))
         self.gg = GGsel(session, "1", "fixture")
         self.gg.base = str(server.make_url("/gg"))
-        self.star = Starvell(session, "session")
+        self.star = Starvell(session, "stv_test")
         self.star.http.base = str(server.make_url("/sv"))
         self.engine = Engine(self.star, self.tg, self.store, {}, self.gg, Decimal(80))
         self.supplier = AsyncMock()
@@ -73,8 +73,9 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
                 self.base = body["price"]
             elif path == "/gg/v2/offers/123/options/5/variants":
                 self.variants[1].update(body["variants"][0])
-            elif path == "/sv/offers/lot/partial-update":
+            elif path == "/sv/v1/offers/partial-update":
                 self.star_price = body["price"]
+                return web.Response(status=200)
             else:
                 self.fail(path)
             return web.json_response({"data": {}})
@@ -84,16 +85,14 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
         if path == "/gg/v2/offers/123/options":
             return web.json_response({"data": [{"id": 5, "type": "radio_button", "is_required": True,
                                               "status": "active", "variants": self.variants}]})
-        if path == "/sv/offers/lot":
-            return web.json_response({"publicId": "lot", "price": self.star_price})
         self.fail(path)
 
     async def due(self, key):
         self.store.db.execute("UPDATE price_rules SET due=0 WHERE offer=?", (key,))
         await self.pricer.tick(key)
 
-    async def enable(self, key, margin="20", observed=None):
-        plan = await self.pricer.plan(key, Decimal(margin), observed=observed)
+    async def enable(self, key, margin="20"):
+        plan = await self.pricer.plan(key, Decimal(margin))
         self.pricer.configure(plan, Decimal(margin), 900)
         self.assertLessEqual(self.pricer.rule(key)[3], time.time())
         self.assertFalse(self.changes)
@@ -173,15 +172,13 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
             await self.enable(self.key)
         self.supplier.balance.return_value = Decimal("0.1")
         with self.assertRaises(ContractError):
-            await self.enable("lot", observed=Decimal(99))
+            await self.enable("lot")
         self.assertFalse(self.changes)
 
-    async def test_starvell_confirm_units_and_remove(self):
-        with self.assertRaises(ContractError):
-            await self.enable("lot", observed=Decimal(98))
-        await self.enable("lot", observed=Decimal(99))
+    async def test_starvell_rubles_and_remove(self):
+        await self.enable("lot")
         await self.due("lot")
-        self.assertEqual(self.changes, [("POST", "/sv/offers/lot/partial-update", {"price": "10000"})])
+        self.assertEqual(self.changes, [("POST", "/sv/v1/offers/partial-update", {"offerId": "lot", "price": "107"})])
         self.store.unbind_supplier("lot", "dpgame")
         self.assertIsNone(self.pricer.rule("lot"))
 
@@ -238,19 +235,18 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
         await self.menu("Включить общую автоцену")
         self.assertEqual(self.pricer.rule(self.key)[:2], ("30", 3600))
         self.assertEqual(self.pricer.rule(self.other)[:2], ("35", 900))
-        self.assertEqual(self.pricer.rule("lot")[1], 0)
+        self.assertEqual(self.pricer.rule("lot")[1], 3600)
         _, buttons = await self.menu("Объявления Starvell")
         await self.menu(buttons[0][0])
-        for value in ("Автоцена", "Сверить цену Starvell", "99", "Подтвердить цену Starvell"):
-            await self.menu(value)
-        self.assertEqual(self.pricer.rule("lot")[:3], ("30", 3600, 100))
+        await self.menu("Автоцена")
+        self.assertEqual(self.pricer.rule("lot")[:3], ("30", 3600, 1))
         text, _ = await self.menu("Показать расчёт цены")
-        self.assertIn("115,00 ₽", text)
+        self.assertIn("122,00 ₽", text)
         self.assertFalse(self.changes)
         self.pricer.disable(self.key)
         self.pricer.set_global(40, 900)
         self.assertEqual(self.pricer.rule(self.key)[1], 0)
-        self.assertEqual(self.pricer.rule("lot")[:3], ("40", 900, 100))
+        self.assertEqual(self.pricer.rule("lot")[:3], ("40", 900, 1))
         self.pricer.disable(self.key, inherit=True)
         self.assertEqual(self.pricer.rule(self.key)[:2], ("40", 900))
         self.store.bind_suppliers("ggsel:456", [("dpgame", "7", "")])
@@ -323,10 +319,56 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
         plan = await self.pricer.plan(self.other, Decimal(30))
         self.pricer.configure(plan, Decimal(30), 86400)
 
-    async def test_starvell_reuses_units_and_immediate_update(self):
-        await self.enable("lot", observed=Decimal(99))
+    async def test_starvell_buyer_payment_methods_and_seller_payout(self):
+        self.store.bind_suppliers("lot", [("dpgame", "269", "Roblox · 50 Robux · Global")], replace=True)
+        self.store.put("manual_conversion", "96.52")
+        self.supplier.quote.return_value = Decimal("0.599")
+        plan = await self.enable("lot", "10")
+        self.assertEqual(plan.target, 69)
+        self.assertIn("64,86 ₽", plan.summary())
+        self.assertIn("маржа 10,9%", plan.summary())
+        self.assertIn("СБП ≈ 80,94 ₽", plan.summary())
+        rule = self.pricer.rule("lot")
+        _, buttons = await self.menu("Объявления Starvell")
+        await self.menu(buttons[0][0])
+        for value in ("Автоцена", "Цена для покупателя", "84,30 ₽"):
+            text, _ = await self.menu(value)
+        for part in ("84,30 ₽", "79,24 ₽", "21,42 ₽", "27,0%", "12,65 ₽", "98,89 ₽",
+                     "101,41 ₽", "102,28 ₽", "103,74 ₽", "97,92 ₽"):
+            self.assertIn(part, text)
+        await self.menu("Комиссия Starvell")
+        text, _ = await self.menu("10%")
+        self.assertIn("Starvell +10%", text)
+        self.assertIn("21,42 ₽", text)
+        self.assertEqual(self.pricer.rule("lot"), rule)
+        self.assertFalse(self.changes)
+        self.assertIsNone(self.store.get("star_price/lot"))
         await self.pricer.tick("lot")
-        self.assertEqual(self.star_price, "10000")
+        self.assertEqual(self.star_price, "69")
+        await self.menu("Комиссия Starvell")
+        text, _ = await self.menu("По привязке")
+        self.assertIn("Starvell +15%", text)
+        self.assertEqual(self.store.get("star_price/lot"), "69")
+
+    async def test_starvell_order_uses_seller_amount_only_once(self):
+        self.store.put("manual_conversion", "96.52")
+        order = Order.parse({"id": "order", "status": "COMPLETED", "buyer": {"publicId": "buyer"},
+                             "offerPublicId": "lot", "createdAt": "2026-12-10T09:50:00Z",
+                             "basePrice": 8430, "totalPrice": 9889, "quantity": 1}, "seller")
+        self.assertIn("79,24 ₽", order.payment_summary())
+        self.assertEqual(order.values()["proceeds"], "84,30 ₽")
+        history = self.engine.fulfillment.history_snapshot(order, "0.599")
+        self.store.db.execute("""INSERT INTO purchases(oid,reference,offer,buyer,quantity,stage,history)
+            VALUES('order','ref','lot','buyer',1,'done',?)""", (history,))
+        _, buttons = await self.menu("Заказы Starvell")
+        text, _ = await self.menu(buttons[0][0])
+        for amount in ("98,89 ₽", "14,59 ₽", "84,30 ₽", "79,24 ₽", "+21,42 ₽", "27,0%"):
+            self.assertIn(amount, text)
+
+    async def test_starvell_reuses_units_and_immediate_update(self):
+        await self.enable("lot")
+        await self.pricer.tick("lot")
+        self.assertEqual(self.star_price, "107")
         _, buttons = await self.menu("Объявления Starvell")
         await self.menu(buttons[0][0])
         text, _ = await self.menu("Автоцена")
@@ -338,7 +380,7 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
         self.assertIn("сразу", text)
         await self.menu("Включить автоцену")
         await self.pricer.tick("lot")
-        self.assertEqual(self.star_price, "11500")
+        self.assertEqual(self.star_price, "122")
 
     async def test_old_orders_use_same_layout_without_replaying_receipts(self):
         for oid, offer, title in (

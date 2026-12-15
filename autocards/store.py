@@ -44,6 +44,10 @@ class Store:
             self.db.execute("ALTER TABLE price_rules ADD COLUMN origin TEXT NOT NULL DEFAULT 'individual'")
         if "checked_at" not in {r[1] for r in self.db.execute("PRAGMA table_info(price_rules)")}:
             self.db.execute("ALTER TABLE price_rules ADD COLUMN checked_at REAL")
+        # V1 accepts rubles. Preserve old blocked rules until the owner resumes them.
+        self.db.execute("""UPDATE price_rules SET scale=1,
+                        status=CASE WHEN scale=0 THEN 'После перехода на Seller API подтвердите расчёт' ELSE status END
+                        WHERE offer NOT LIKE 'ggsel:%' AND scale<>1""")
         if "history" not in {r[1] for r in self.db.execute("PRAGMA table_info(purchases)")}:
             self.db.execute("ALTER TABLE purchases ADD COLUMN history TEXT")
         if "receipt_title" not in {r[1] for r in self.db.execute("PRAGMA table_info(purchases)")}:

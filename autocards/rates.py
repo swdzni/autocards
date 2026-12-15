@@ -60,18 +60,36 @@ async def refresh(engine):
     raise ContractError("Нет конвертации GGsel у привязанных товаров")
 
 
+def cached_star(store):
+    age = time.time() - float(store.get("star_checked", 0))
+    if 0 <= age < INTERVAL * 2:
+        return amount(store.get("star_course")) or None
+
+
+async def refresh_star(engine):
+    rate = await engine.api.payout_rate()
+    if rate != cached_star(engine.store):
+        logging.info("Starvell · курс вывода %.4f ₽/USDT", rate)
+    engine.store.put("star_course", rate)
+    engine.store.put("star_checked", time.time())
+    engine.pricer.wake.set()
+
+
 async def monitor(engine):
-    retry_at = 0
+    retry_at = {}
     while True:
         now = time.time()
-        checked = float(engine.store.get("conversion_checked", 0))
-        if (engine.connections["GGsel"] == "подключён" and not engine.manual_rate and now >= retry_at
-                and not 0 <= now - checked < INTERVAL):
+        for platform, field, operation in (("Starvell", "star_checked", refresh_star),
+                                            ("GGsel", "conversion_checked", refresh)):
+            checked = float(engine.store.get(field, 0))
+            if (engine.connections[platform] != "подключён" or engine.manual_rate
+                    or now < retry_at.get(platform, 0) or 0 <= now - checked < INTERVAL):
+                continue
             try:
-                await refresh(engine)
+                await operation(engine)
             except Exception as exc:
                 if not engine.denied(exc):
                     detail = str(exc) if isinstance(exc, (ApiError, ContractError)) else type(exc).__name__
-                    logging.warning("Конвертация GGsel · %s", detail)
-                retry_at = now + 300
+                    logging.warning("Конвертация %s · %s", platform, detail)
+                retry_at[platform] = now + 300
         await asyncio.sleep(10)

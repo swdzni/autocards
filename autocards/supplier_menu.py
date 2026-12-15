@@ -8,6 +8,7 @@ from .plugins.suppliers.base import CatalogEntry, SupplierError, Unavailable, ma
 
 from .fulfillment import INSTRUCTION
 from .pricing import PERIODS
+from .starvell_pricing import WITHDRAWAL_FEE
 from .models import offer_id, validate_template
 
 
@@ -142,7 +143,6 @@ class SupplierMenu:
         interval = next((name for name, seconds in PERIODS.items() if seconds == period), None)
         status = f"{margin}% · {interval}" if period else "Выключена"
         counts = dict(self.flow.db.execute("SELECT origin,count(*) FROM price_rules GROUP BY origin"))
-        waiting = self.flow.db.execute("SELECT count(*) FROM price_rules WHERE scale=0").fetchone()[0]
         text = (f"Общая автоцена · {status}\n\n"
                 "Для всех текущих и новых объявлений с поставщиком. Индивидуальные правила и исключения сохраняются."
                 f"\n\nОбщих · {counts.get('global',0)}   Личных · {counts.get('individual',0)}   Исключено · {counts.get('off',0)}")
@@ -150,11 +150,6 @@ class SupplierMenu:
         if period:
             text += "\n\n" + pricer.timing()
             buttons.insert(0, ["Обновить данные автоцены"])
-        if waiting:
-            text += (f"\n\nStarvell · ждут ввода цены ({waiting})\n"
-                     "В карточке нажмите «Автоцена» → «Ввести цену Starvell». Это нужно один раз, "
-                     "чтобы отличить рубли от копеек.")
-            buttons.insert(0, ["Объявления Starvell"])
         if period:
             buttons.append(["Отключить общую автоцену"])
         return text, buttons + [["Объявления", "Настройки выдачи"], ["Меню"]]
@@ -206,7 +201,7 @@ class SupplierMenu:
             self.step = "global_confirm"
             return (f"Маржа {self.margin}% · {value}\n\nПосле подтверждения бот сразу пересчитает и обновит цены. Затем — раз в {value}. "
                     "Правило охватит текущие и будущие привязки без личных настроек. "
-                    "Для Starvell один раз укажите текущую цену продавца. Выключение общего правила сохраняет личные.",
+                    "На Starvell изменение от 40% вызовет повторную модерацию. Выключение общего правила сохраняет личные.",
                     [["Включить общую автоцену"]] + BUTTONS)
         if self.step == "global_confirm" and value == "Включить общую автоцену":
             self.flow.engine.pricer.set_global(self.margin, self.period)
@@ -228,11 +223,11 @@ class SupplierMenu:
             self.step = "withdrawal"
             engine = self.flow.engine
             fee = "карта 2%" if engine.card_factor > 1 else "без комиссии"
-            return (f"Курс и вывод\n\n{engine.rate_label}\n"
-                    "Автокурс обновляется раз в час по ценам товара GGsel в ₽ и $.\n\n"
+            return (f"Курс и вывод\n\n{engine.rate_label}\n{engine.star_rate_label}\n"
+                    "Раз в час берём цены товара GGsel и курс вывода Starvell.\n\n"
                     f"GGsel · комиссии категории и оплаты, затем {fee}.\n"
-                    "Starvell · берём цену продавца до вывода. Дополнительные удержания не учтены.\n\n"
-                    "Для обеих площадок этот курс переводит закупку в рубли. "
+                    f"Starvell · вывод −{WITHDRAWAL_FEE}% от зачисления, 1 USDT ≈ 1 USD.\n\n"
+                    "Ручной курс общий для двух площадок. "
                     "Чтобы задать его вручную, введите число, например 83,50. Для возврата к автокурсу напишите авто.\n"
                     "Для вывода GGsel напишите карта или без комиссии.", BUTTONS)
         if self.step == "confirm_sku":
@@ -267,7 +262,7 @@ class SupplierMenu:
             self.step = None
             return self.handle("Настройки выдачи")
         if self.step == "instruction":
-            validate_template(value, 1600)
+            validate_template(value, 900 if self.flow.engine.api else 1600)
             store.put("instruction", value)
             self.step = None
             return "Инструкция для выдачи сохранена.", BUTTONS

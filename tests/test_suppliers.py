@@ -159,8 +159,8 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.flow.row("sale1")["stage"], "done")
         await self.engine.accept(self.order)
         self.assertEqual(len(self.charges), 1)
-        self.assertEqual(self.api.paced.await_count, 2)
-        self.assertTrue(all(c.args[1]["chatId"] == "c2" for c in self.api.paced.await_args_list))
+        self.assertEqual(self.api.send.await_count, 2)
+        self.assertTrue(all(c.args[0] == "c2" for c in self.api.send.await_args_list))
         return self.charges[0]
 
     async def test_dp_instant(self):
@@ -182,7 +182,7 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["referenceId"], self.flow.row("sale1")["reference"])
         self.assertEqual(body["orders"], [{"denominationId": "us", "quantity": 2, "isLongOrder": False, "fields": []}])
         self.assertIn(("/api/v1/orders", {"orderId": "ar-5", "unhide": "true"}), self.reads)
-        text = self.api.paced.await_args.args[1]["content"]
+        text = self.api.send.await_args.args[2]
         self.assertTrue(text.startswith("Код 2 из 2\n\nar2\n\n"))
         self.assertNotIn("hidden-serial", text)
         self.assertNotIn("S/N", text)
@@ -291,7 +291,7 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         await self.engine.accept(self.order)
         self.assertEqual(self.flow.row("sale1")["stage"], "hold")
         self.assertEqual(len(self.charges), 1)
-        self.api.paced.assert_not_awaited()
+        self.api.send.assert_not_awaited()
 
     async def test_cheapest_auto_uses_available_total(self):
         for action in ("Настройки выдачи", "Основной поставщик", "Самый дешёвый",
@@ -307,6 +307,19 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.charges), 1)
         self.assertEqual(self.charges[0][0], "/api/store/positions/purchase")
 
+    async def test_legacy_instruction_blocks_debit_until_shortened(self):
+        await self.select("dpgame")
+        self.store.put("instruction", "🙂" * 460)
+        for _ in range(2):
+            await self.engine.accept(self.order)
+        self.assertFalse(self.charges)
+        self.assertEqual(self.flow.row("sale1")["stage"], "selected")
+        self.assertEqual(sum("Сократите" in args.args[0] for args in self.tg.send.await_args_list), 1)
+        self.store.put("instruction", "Спасибо!")
+        await self.engine.accept(self.order)
+        self.assertEqual(len(self.charges), 1)
+        self.assertIn("Спасибо!", self.api.send.await_args.args[2])
+
     async def test_auto_and_instruction(self):
         self.store.put("supplier_mode", "auto")
         self.store.put("auto_since", self.order.created-1)
@@ -314,7 +327,7 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.store.put("instruction", "Отзыв о заказе {order}")
         await self.engine.accept(self.order)
         self.tg.offer.assert_not_awaited()
-        self.assertIn("Отзыв о заказе A1", self.api.paced.await_args.args[1]["content"])
+        self.assertIn("Отзыв о заказе A1", self.api.send.await_args.args[2])
         self.assertIsNone(self.flow.row("sale1")["delivery"])
 
     async def test_out_of_stock(self):
@@ -351,14 +364,14 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
 
     async def test_delivery_interrupted_after_first_code(self):
         await self.select("dpgame")
-        self.api.paced.side_effect = [None, ApiError("Starvell", "/messages/send", 502)]
+        self.api.send.side_effect = [None, ApiError("Starvell", "/v1/messages/send", 502)]
         await self.engine.accept(self.order)
         self.store.db.close()
         self.boot()
         await self.engine.accept(self.order)
         row = self.flow.row("sale1")
         self.assertEqual((row["stage"], row["sent"]), ("hold", 1))
-        self.assertEqual(self.api.paced.await_count, 2)
+        self.assertEqual(self.api.send.await_count, 2)
         self.assertEqual(len(self.charges), 1)
 
     async def test_supplier_menu(self):
@@ -543,7 +556,7 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
             self.assertIn(label, text)
         self.assertNotIn("fz1", text)
         self.assertEqual(len(self.charges), 1)
-        self.assertEqual(self.api.paced.await_count, 2)
+        self.assertEqual(self.api.send.await_count, 2)
 
     async def test_click_on_completed_legacy_card(self):
         token = await self.select("dpgame")
@@ -560,7 +573,7 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Успешная выдача", text)
         self.assertNotIn("Выберите поставщика", text)
         self.assertEqual(len(self.charges), 1)
-        self.assertEqual(self.api.paced.await_count, 2)
+        self.assertEqual(self.api.send.await_count, 2)
 
     async def test_auto_delivery_receipt_without_card(self):
         self.store.put("supplier_mode", "auto")
@@ -583,3 +596,19 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         detail, _ = await self.owner_menu(buttons[0][0])
         for value in ("Starvell · #A1", "Gift card × 2", "К зачислению · 230,00 ₽", "DPGame", "Закупка · $"):
             self.assertIn(value, detail)
+
+    async def test_legacy_numeric_buyer_keeps_purchase_reference(self):
+        await self.select("dpgame")
+        self.pending_dp = True
+        await self.engine.accept(self.order)
+        row = self.flow.row("sale1")
+        self.assertEqual(row["stage"], "waiting")
+        self.store.put("seller", "old")
+        self.store.put("starvell_public_id", self.engine.seller)
+        self.store.db.execute("UPDATE purchases SET buyer='123' WHERE oid='sale1'")
+        await self.engine.accept(self.order)
+        updated = self.flow.row("sale1")
+        self.assertEqual(updated["reference"], row["reference"])
+        self.assertEqual(updated["buyer"], self.order.buyer_id)
+        self.assertEqual(updated["stage"], "done")
+        self.assertEqual(len(self.charges), 1)

@@ -8,7 +8,7 @@ import time
 from .api import ApiError
 from .ggsel import number
 from .ggsel_pricing import money
-from .rates import cached_usd
+from .rates import cached_usd, cached_star
 from .pricing import Repricer
 from .plugins.suppliers.base import SupplierError
 from .models import ContractError, Order, identifier, instant, marketplace
@@ -51,7 +51,7 @@ class Engine:
         self.ggsel = ggsel
         self.usd_rub = usd_rub
         self.connections = {
-            "Starvell": "подключение" if api else "не настроен · заполните STARVELL_SESSION",
+            "Starvell": "подключение" if api else "не настроен · заполните STARVELL_API_KEY",
             "GGsel": "подключение" if ggsel else "не настроен · заполните GGSEL_SELLER_ID и GGSEL_API_KEY",
         }
         self.stopped = {name: asyncio.Event() for name in self.connections}
@@ -64,6 +64,7 @@ class Engine:
         self.plugins = plugins
         self.fulfillment = None
         self.seller = None
+        self.star_offers = {}
         self.active = {}
         self.workers = {}
         self.waiting_orders = {}
@@ -87,21 +88,48 @@ class Engine:
         source = "вручную" if self.manual_rate else "GGsel"
         return f"{self.rate:.2f} ₽/$ · {source}".replace(".", ",")
 
+    def rate_for(self, platform):
+        if platform == "Starvell":
+            return self.manual_rate or cached_star(self.store)
+        return self.rate
+
+    @property
+    def star_rate_label(self):
+        rate = self.rate_for("Starvell")
+        if not rate:
+            return "Starvell · нет курса вывода"
+        unit = "₽/$ · вручную" if self.manual_rate else "₽/USDT · вывод"
+        return f"Starvell · {rate:.2f} {unit}".replace(".", ",")
+
     @property
     def card_factor(self):
         return Decimal("1.02") if self.store.get("card_fee", "1") == "1" else Decimal(1)
 
     async def identify(self):
-        seller, public = await self.api.profile()
-        if self.store.get("seller", seller) != seller:
+        public = await self.api.profile()
+        previous = self.store.get("starvell_public_id")
+        if previous and previous != public:
             raise ContractError("Файл состояния принадлежит другому аккаунту Starvell")
-        self.store.put("seller", seller)
-        self.seller, self.public = seller, public
+        if not previous and self.store.get("seller"):
+            # Legacy stored a numeric seller ID. Verify ownership through an existing sale.
+            old = self.store.db.execute("""SELECT oid,offer FROM purchases WHERE oid NOT LIKE 'ggsel:%'
+                                         ORDER BY id DESC LIMIT 1""").fetchone()
+            if old:
+                try:
+                    sale = await self.api.order(old[0])
+                except ApiError as exc:
+                    if exc.status == 404:
+                        raise ContractError("Ключ Starvell не видит заказ из прежней базы. Проверьте аккаунт.") from exc
+                    raise
+                if sale.get("id") != old[0] or sale.get("offerPublicId") not in (None, old[1]):
+                    raise ContractError("Не совпадает заказ из прежней базы Starvell")
+        self.store.put("starvell_public_id", public)
+        self.seller = public
         self.connected("Starvell")
 
     def connected(self, name):
         self.connections[name] = "подключён"
-        logging.info("%s: %s", name, "сессия продавца подтверждена" if name == "Starvell"
+        logging.info("%s: %s", name, "ключ Seller API v1 подтверждён" if name == "Starvell"
                      else "доступ к продажам v1 и чатам v2 подтверждён")
 
     def stop_market(self, name, error):
@@ -136,6 +164,10 @@ class Engine:
         try:
             await operation()
         except ApiError as exc:
+            if key.startswith("review/") and exc.code in ("REVIEW_HIDDEN", "REVIEW_ALREADY_RESPONDED", "REVIEW_NOT_FOUND"):
+                self.store.complete(key)
+                logging.info("Отзыв Starvell пропущен · %s", exc.code)
+                return True
             if self.denied(exc):
                 if single_request:
                     self.store.release(key)
@@ -198,7 +230,7 @@ class Engine:
             key = f"plugin/{name}/{order.id}"
             if self.store.status(key) is None:
                 current = await self.details(order.id)
-                if current.status == "CREATED" and current.offer == offer:
+                if current.status == "CREATED" and current.fulfillable and current.offer == offer:
                     async def invoke():
                         async with asyncio.timeout(45):
                             await self.plugins[name].on_order(current)
@@ -209,18 +241,24 @@ class Engine:
         chat_orders = {}
         all_commands = self.store.get("command_scope") == "all"
         raw = await self.api.orders(status="CREATED") if all_commands or self.store.has_starvell_bindings() else []
+        # The list has no offerPublicId. Resolve each new active sale once, then
+        # skip unrelated sales until the bindings or the set of active IDs change.
+        active_ids = {identifier(item.get("id")) for item in raw}
+        self.star_offers = {k: v for k, v in self.star_offers.items() if k in active_ids}
+        failed = set()
         for item in raw:
+            oid = identifier(item.get("id"))
             try:
-                oid = identifier(item.get("id"))
-                offer = item.get("offerPublicId")
-                if offer and not all_commands and not self.store.is_bound(str(offer)):
+                if oid in self.star_offers and not all_commands and not self.store.is_bound(self.star_offers[oid]):
                     continue
-                has_buyer = item.get("buyer") or item.get("user")
-                if not offer or not has_buyer or any(item.get(k) is None for k in ("buyerId", "sellerId", "createdAt", "offerDetails")):
-                    order = await self.details(oid)
-                else:
-                    order = Order.parse(item, self.seller)
-                if order.status == "CREATED":
+                if not isinstance(item.get("buyer"), dict):
+                    continue
+                order = await self.details(oid)
+                if order.offer:
+                    self.star_offers[oid] = order.offer
+                if order.buyer_id != (item.get("buyer") or {}).get("publicId"):
+                    raise ContractError("Покупатель в списке и заказе различается")
+                if order.status == "CREATED" and order.paid is not None:
                     bound = self.store.is_bound(order.offer)
                     if bound:
                         orders[order.id] = order
@@ -230,10 +268,11 @@ class Engine:
             except (ContractError, ApiError) as exc:
                 if self.denied(exc):
                     return False
+                failed.add(oid)
                 logging.error("Чтение заказа %s: %s", item.get("id", "?"), exc)
         unchanged = {oid for oid, order in orders.items() if order == self.active.get(oid)
                      and self.waiting_unchanged(oid, order.offer)}
-        return await self.run_orders("Starvell", orders, lambda: self.dispatch_chats(chat_orders), unchanged=unchanged)
+        return await self.run_orders("Starvell", orders, lambda: self.dispatch_chats(chat_orders), failed=failed, unchanged=unchanged)
 
     async def run_orders(self, platform, orders, chats, failed=frozenset(), unchanged=frozenset()):
         previous = {oid for oid in self.active if marketplace(oid) == platform}
@@ -310,7 +349,7 @@ class Engine:
             return None
         links = tuple(self.store.db.execute("SELECT provider,sku FROM supplier_items WHERE offer=? ORDER BY provider", (offer,)))
         modules = tuple(self.store.db.execute("SELECT plugin FROM bindings WHERE offer=? ORDER BY plugin", (offer,)))
-        return row, links, modules, self.rate, self.card_factor, self.store.get("supplier_mode"), self.store.get("default_supplier")
+        return row, links, modules, self.rate_for(marketplace(oid)), self.card_factor, self.store.get("supplier_mode"), self.store.get("default_supplier")
 
     async def gg_sales(self):
         db = self.store.db
@@ -436,7 +475,8 @@ class Engine:
             await self.reply(order, mid, name, template)
 
     async def dispatch_chats(self, orders):
-        chat_map = await self.api.chats(self.seller) if any(not o.chat for o in orders.values()) else {}
+        buyers = {o.buyer_id for o in orders.values() if not o.chat}
+        chat_map = await self.api.chats(self.seller, buyers) if buyers else {}
         chats = defaultdict(list)
         for o in orders.values():
             ids = {o.chat} if o.chat else chat_map.get(o.buyer_id, set())
@@ -449,7 +489,7 @@ class Engine:
 
     async def route(self, group, message, command_ref):
         when = instant(message["createdAt"])
-        buyer = str(message.get("authorId"))
+        buyer = str(message.get("authorPublicId"))
         possible = [o for o in group if o.buyer_id == buyer and o.created <= when]
         linked = message.get("orderId") or (message.get("order") or {}).get("id")
         if linked is not None:
@@ -467,10 +507,14 @@ class Engine:
             # Also account for orders which closed between polls, including while offline.
             filters = {"username": order.buyer} if order.buyer != buyer else {}
             for raw in await self.api.orders(**filters):
-                if str(raw.get("buyerId")) != buyer or raw.get("status") in ("PRE_CREATED", "FAILED"):
+                if (raw.get("buyer") or {}).get("publicId") != buyer or raw.get("status") in ("PRE_CREATED", "FAILED"):
                     continue
-                other = Order.parse(raw, self.seller)
-                if other.id != order.id and other.created <= when and (other.ended is None or when <= other.ended):
+                if raw.get("id") == order.id or instant(raw.get("createdAt")) > when:
+                    continue
+                if raw.get("status") == "CREATED":
+                    return None
+                other = await self.details(identifier(raw.get("id")))
+                if other.ended is None or when <= other.ended:
                     return None
         return order
 
@@ -479,12 +523,12 @@ class Engine:
         messages = await self.api.messages(chat, self.store.get(key), max(self.start, min(o.created for o in group)))
         commands = self.store.commands()
         for message in messages:
-            if str(message.get("chatId")) != chat:
+            if message.get("chatId", chat) != chat:
                 raise ContractError("Сообщение без подтверждённого chatId")
             metadata = message.get("metadata") or {}
             if message.get("type") == "NOTIFICATION":
                 event = metadata.get("notificationType")
-                oid = str((message.get("order") or {}).get("id") or message.get("orderId") or "")
+                oid = str((message.get("order") or {}).get("id") or metadata.get("orderId") or "")
                 if any(o.id == oid for o in group):
                     if event in ("ORDER_PAYMENT", "ORDER_REOPENED"):
                         self.store.put("gate/" + oid, "open")
@@ -514,7 +558,7 @@ class Engine:
             logging.info("Команда %s пропущена: заказ %s без привязки объявления", command, current.id)
             return
         try:
-            text = order.render(template, 2048)
+            text = order.render(template, 1000 if order.platform == "Starvell" else 2048)
         except ValueError as exc:
             logging.error("Заказ %s, шаблон %s: %s", order.short, command, exc)
             return
@@ -528,21 +572,29 @@ class Engine:
     async def review(self, review):
         rid = identifier(review.get("id"))
         key = "review/" + rid
-        if self.store.status(key) or review.get("reviewResponse") or review.get("isHidden") or review.get("isNotCounted"):
+        if self.store.status(key):
             return
-        if str(review.get("recipientId", self.seller)) != self.seller:
-            return
-        oid = identifier(review.get("orderId") or (review.get("order") or {}).get("id"), "review.orderId")
-        offer = review.get("offerPublicId") or (review.get("order") or {}).get("offerPublicId")
-        if offer and not self.store.allows_reply("review_scope", str(offer)):
+        if review.get("response") or not review.get("orderId"):
             self.store.skip(key)
             return
+        oid = identifier(review["orderId"], "review.orderId")
         order = await self.details(oid)
         if order.status not in {"CREATED", "COMPLETED"}:
+            self.store.skip(key)
             return
         if not self.store.allows_reply("review_scope", order.offer):
             self.store.skip(key)
             logging.info("Отзыв %s пропущен: заказ %s без привязки объявления", rid, oid)
+            return
+        try:
+            detail = await self.api.review_for_order(oid)
+        except ApiError as exc:
+            if exc.code != "REVIEW_NOT_FOUND":
+                raise
+            self.store.skip(key)
+            return
+        if detail.get("id") != rid or detail.get("response") or detail["isHidden"]:
+            self.store.skip(key)
             return
         text = order.render(self.store.get("review"), 1000)
         await self.once(key, lambda: self.api.review_reply(rid, text))
@@ -550,26 +602,33 @@ class Engine:
     async def reviews(self):
         if self.store.get("review_scope") == "bound" and not self.store.has_starvell_bindings():
             return "нет привязанных объявлений"
-        cutoff = float(self.store.get("reviews_since", self.start))
+        # V1 rounds createdAt to Monday UTC. Snapshot IDs on first connection,
+        # then include equal timestamps so a second review that week is not lost.
+        baseline = self.store.get("starvell_review_week") is None
+        cutoff = float(self.store.get("starvell_review_week", 0))
         latest = cutoff
         valid = True
         scanned = 0
-        async for page in self.api.pages("/reviews/list", "reviews", {"filter": {"recipientPublicId": self.public}},
-                                         30, 600, nested=True):
+        async for page in self.api.review_pages():
             scanned += len(page)
             reached = False
             for review in page:
                 created = instant(review.get("createdAt"))
+                rid = identifier(review.get("id"))
                 if created < cutoff:
                     reached = True
                     continue
                 latest = max(latest, created)
-                if await self.isolated("Отзыв " + identifier(review.get("id")), self.review(review)) is False:
+                if baseline:
+                    self.store.skip("review/" + rid)
+                elif await self.isolated("Отзыв " + rid, self.review(review)) is False:
                     valid = False
-            if reached:
+                    if self.stopped["Starvell"].is_set():
+                        return False
+            if reached or (baseline and page and instant(page[-1]["createdAt"]) < latest):
                 break
         if valid:
-            self.store.put("reviews_since", latest)
+            self.store.put("starvell_review_week", latest)
         return f"просмотрено отзывов: {scanned}"
 
     async def connect(self, name):

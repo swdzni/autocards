@@ -17,7 +17,7 @@ MENU = [["Заказы", "Объявления"], ["Плагины", "Площа
 LABELS = {"Заказы": "📦 Заказы", "Объявления": "🏷 Объявления", "Плагины": "🧩 Плагины",
           "Площадки": "🏪 Площадки", "Настройки выдачи": "⚙ Настройки", "Автоответы": "💬 Автоответы",
           "Журнал закупок": "Журнал закупок", "Проверить отправки": "⚠ Неподтверждённые операции",
-          "Сверить цену Starvell": "Ввести цену Starvell", "Обновить данные автоцены": "↻ Обновить данные",
+          "Обновить данные автоцены": "↻ Обновить данные",
           "Обновить данные позиции": "↻ Обновить данные", "Меню": "⌂ Меню", "К объявлению": "‹ К объявлению", "Обновить расчёт": "↻ Обновить",
           "Назад по списку": "‹ Назад", "Дальше по списку": "Далее ›", "Добавить объявление": "＋ Добавить объявление"}
 SCOPE_MENU = "Где отвечать"
@@ -51,8 +51,8 @@ class Admin:
                 counts[marketplace(offer)] += 1
         for name, status in self.engine.connections.items():
             brief = status if detailed else status.split(" · ")[0]
-            if not detailed and "SESSION_NOT_FOUND" in status:
-                brief = "SESSION_NOT_FOUND"
+            if not detailed and "INVALID_API_KEY" in status:
+                brief = "INVALID_API_KEY"
             lines.append(f"\n{name} — {brief}")
             if detailed:
                 orders = sum(o.platform == name for o in self.engine.active.values())
@@ -67,6 +67,8 @@ class Admin:
             return "\n".join(lines), buttons + [["Меню"]]
         if self.engine.rate:
             lines.append("\n" + self.engine.rate_label)
+        if self.engine.api and not self.engine.manual_rate:
+            lines.append(self.engine.star_rate_label)
         return "\n".join(lines), MENU
 
     def orders(self, name=None):
@@ -156,7 +158,7 @@ class Admin:
             self.step = "instruction_edit"
             return "Введите сообщение после последнего кода.", [["После выдачи", "Автоответы"]]
         if self.step == "instruction_edit" and value and value not in ("Меню", "Автоответы", "/start", "/menu", "/cancel"):
-            validate_template(value, 1600)
+            validate_template(value, 900 if self.engine.api else 1600)
             self.store.put("instruction", value)
             self.step = "instruction_preview"
             text, buttons = self.suppliers.instruction_view()
@@ -336,7 +338,7 @@ class Admin:
                 return ("Поля шаблона\n\n{buyer} — покупатель\n{product} — товар\n{group} — группа\n"
                         "{order} — номер заказа\n{date} — дата заказа\n{proceeds} — сумма до вывода\n\nВведите текст ответа.",
                         [["Автоответы", "Меню"]])
-            validate_template(value, 2048 if self.choice else 1000)
+            validate_template(value, 2048 if self.choice and not self.engine.api else 1000)
             if self.choice:
                 self.store.command(self.choice, value)
             else:

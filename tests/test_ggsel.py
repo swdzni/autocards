@@ -238,7 +238,7 @@ class GGselIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.logins, 1)
         self.assertEqual(self.flow.row("ggsel:41")["stage"], "done")
         self.assertIsNone(self.flow.row("41"))
-        self.engine.api.paced.assert_not_awaited()
+        self.engine.api.send.assert_not_awaited()
 
     async def test_commissions_withdrawal_and_existing_card(self):
         self.bind()
@@ -429,9 +429,12 @@ class GGselIntegration(unittest.IsolatedAsyncioTestCase):
         self.store.bind("123", "sample")
         self.engine.seller = "1"
         self.engine.api.orders.return_value = [{
-            "id": "41", "sellerId": "1", "buyerId": "7", "buyer": {"id": "7"},
+            "id": "41", "buyer": {"publicId": "7"},
             "chatId": "90", "offerPublicId": "123", "offerDetails": {}, "status": "CREATED",
-            "createdAt": INVOICE["date_pay"]}]
+            "createdAt": INVOICE["date_pay"], "paidAt": INVOICE["date_pay"],
+            "deliveredGoods": [], "dispute": None, "refundRequest": None, "sellerCompletedAt": None}]
+        self.engine.api.order.return_value = self.engine.api.orders.return_value[0]
+        self.engine.api.chats.return_value = {"7": {"90"}}
         self.engine.api.messages.return_value = []
         await self.engine.sales()
         self.assertEqual(set(self.engine.active), {"41", "ggsel:41"})

@@ -3,6 +3,6 @@
 data/
 __pycache__/
 *.pyc
-
+info/
 .macos/
 .DS_Store

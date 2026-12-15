@@ -6,9 +6,10 @@ from decimal import Decimal
 
 from .api import ApiError
 from .pricing import PERIODS
+from .starvell_pricing import WITHDRAWAL_FEE, payout_summary, profit_summary, star_buyer_summary
 from .ggsel import number, selected_variants, variant_key
 from .ggsel_pricing import ListingPrice, display, variant_label
-from .models import marketplace, offer_id
+from .models import ContractError, marketplace, offer_id
 from .plugins.suppliers.base import CatalogEntry
 from .supplier_menu import BRANDS, SupplierMenu
 
@@ -149,8 +150,6 @@ class Listings:
             origin = self.engine.pricer.origin(self.offer)
             if origin == "off":
                 state = "выкл."
-            elif rule and not rule[2]:
-                state = "введите цену продавца"
             elif origin == "global":
                 state += " · общая"
             lines.append(f"\nАвтоцена · {state}")
@@ -342,8 +341,6 @@ class Listings:
             kind = "Общая" if origin == "global" else "Индивидуальная"
             text += f"{kind} · {rule[0]}% · {interval}\n{rule[4]}"
             text += "\n" + pricer.timing(self.offer)
-            if not rule[2]:
-                buttons.insert(0, ["Сверить цену Starvell"])
             if rule[1]:
                 buttons.append(["Показать расчёт цены", "Обновить данные позиции"])
             elif origin == "global" and rule[2] and pricer.global_rule()[1]:
@@ -354,22 +351,83 @@ class Listings:
         if origin != "global" and pricer.global_rule()[1]:
             buttons.append(["Вернуть общую автоцену"])
         if marketplace(self.offer) == "Starvell":
-            text += ("\n\nЦена продавца = закупка в $ × курс ÷ (1 − маржа). Округление вверх до рубля. "
-                     "Например, при закупке 60 ₽ и марже 40% цена составит 100 ₽ до вывода.\n" + self.engine.rate_label)
+            saved = self.store.get("star_price/" + self.offer)
+            if saved:
+                text += f"\nПоследняя отправленная цена · {display(Decimal(saved))} ₽"
+            buttons.append(["Цена для покупателя"])
+            text += "\nStarvell не отдаёт текущую цену. Изменение от 40% отправит лот на модерацию."
+            text += ("\n\nНа баланс поступает цена лота. Starvell и платёжная система добавляют комиссии сверху.\n"
+                     f"Маржа считается после вывода (−{WITHDRAWAL_FEE}%). Округление цены вверх до рубля.\n"
+                     + self.engine.star_rate_label)
             if self.engine.stopped["Starvell"].is_set() or not self.engine.api:
                 text += "\nStarvell отключён. Обновления приостановлены."
         return text, buttons + [["К объявлению", "Меню"]]
 
-    @staticmethod
-    def star_prompt():
-        return ("Текущая цена Starvell\n\nОткройте объявление в кабинете и введите вашу цену продавца "
-                "в рублях, например 99 или 99,50.\n\nБот сравнит её с числом из API. "
-                "Например, 99 ₽ могут быть записаны как 99 рублей или 9900 копеек. "
-                "Это разовая проверка, чтобы не ошибиться в 100 раз. Сначала покажу расчёт.")
+    async def buyer_preview(self):
+        self.step = "price_buyer"
+        pricer = self.engine.pricer
+        fee = pricer.star_buyer_fee(self.offer)
+        price = self.buyer_price
+        lines = ["Цена для покупателя · Starvell"]
+        if price is not None:
+            source = "Последняя отправленная цена" if self.from_saved else "Введённая цена"
+            lines.append(f"{source} · {display(price)} ₽ на баланс\n{payout_summary(price)}")
+            rate = self.engine.rate_for("Starvell")
+            if rate and self.flow:
+                try:
+                    cost, supplier = await pricer.best_quote(self.flow.mappings(self.offer),
+                                                             self.store.get("default_supplier"))
+                    lines.append(profit_summary(price, cost, supplier, rate))
+                except ContractError as exc:
+                    lines.append(str(exc))
+            else:
+                lines.append("Для расчёта прибыли нужны курс и привязка поставщика.")
+        if fee is None:
+            lines.append("Укажите комиссию категории из формы редактирования лота.")
+        elif price is not None:
+            lines.append(star_buyer_summary(price, fee))
+        else:
+            lines.append(f"Комиссия Starvell сверху · {str(fee).replace('.', ',')}%")
+        lines.append("Введите цену лота в рублях для расчёта. Тарифы ориентировочные. Цена на сайте не изменится.")
+        return "\n\n".join(lines), [["Комиссия Starvell"], ["Автоцена", "К объявлению"]]
+
+    async def buyer_action(self, value):
+        back = [["Автоцена", "К объявлению"]]
+        if value == "Автоцена":
+            return self.price_menu()
+        if self.step == "price_menu":
+            saved = self.store.get("star_price/" + self.offer)
+            self.buyer_price = Decimal(saved) if saved else None
+            self.from_saved = bool(saved)
+            return await self.buyer_preview()
+        if self.step == "price_buyer" and value == "Комиссия Starvell":
+            self.step = "price_buyer_fee"
+            return ("Введите процент для этого лота. Он влияет только на оценку цены покупателя.",
+                    [["15%", "По привязке"]] + back)
+        setting = "star_buyer_fee/" + self.offer
+        editing_fee = self.step == "price_buyer_fee"
+        if editing_fee and value == "По привязке":
+            self.db.execute("DELETE FROM settings WHERE name=?", (setting,))
+            return await self.buyer_preview()
+        raw = value.removesuffix("%" if editing_fee else "₽").strip().replace(",", ".")
+        amount = Decimal(raw) if re.fullmatch(r"[0-9]{1,6}(?:[.][0-9]{1,2})?", raw) else None
+        if editing_fee and amount is not None and 0 <= amount < 100:
+            self.store.put(setting, amount)
+        elif not editing_fee and amount is not None and 0 < amount <= 200000:
+            self.buyer_price = amount
+            self.from_saved = False
+        else:
+            hint = "Введите процент от 0 до 99,99." if editing_fee else "Введите цену от 0,01 до 200 000 ₽."
+            return hint, back
+        return await self.buyer_preview()
 
     async def price_action(self, value):
         pricer = self.engine.pricer
         back = [["К объявлению", "Меню"]]
+        if marketplace(self.offer) == "Starvell" and (
+                self.step in ("price_buyer", "price_buyer_fee")
+                or (self.step == "price_menu" and value == "Цена для покупателя")):
+            return await self.buyer_action(value)
         if self.step == "price_menu":
             if value == "Показать расчёт цены":
                 rule = pricer.rule(self.offer)
@@ -396,37 +454,17 @@ class Listings:
             if value == "Вернуть общую автоцену":
                 pricer.disable(self.offer, inherit=True)
                 return self.price_menu()
-            if value == "Сверить цену Starvell" and pricer.origin(self.offer) == "global":
-                self.step = "price_global_current"
-                return self.star_prompt(), back
             if value == "Отключить автоцену":
                 pricer.disable(self.offer)
                 return self.price_menu()
             if value != "Настроить автоцену":
                 return self.price_menu()
-            self.observed = None
-            self.scale = int(self.store.get("price_scale/" + self.offer, 0))
-            if marketplace(self.offer) == "Starvell" and not self.scale:
-                self.step = "price_current"
-                return self.star_prompt(), back
             self.step = "price_margin"
             return self.margin_prompt()
-        if self.step in ("price_current", "price_margin", "price_global_current"):
+        if self.step == "price_margin":
             raw = value.strip().removesuffix("%").replace(",", ".")
             if not re.fullmatch(r"[0-9]{1,9}(?:[.][0-9]{1,2})?", raw):
                 return "Введите число, например 35 или 32,5.", back
-            if self.step == "price_global_current":
-                margin, period = pricer.global_rule()
-                if not period or pricer.origin(self.offer) != "global":
-                    return self.price_menu()
-                plan = await pricer.plan(self.offer, Decimal(margin), observed=Decimal(raw))
-                self.plan = plan
-                self.step = "price_scale_confirm"
-                return plan.summary() + "\n\nСразу обновить цену и включить общее расписание?", [["Подтвердить цену Starvell"]] + back
-            if self.step == "price_current":
-                self.observed = Decimal(raw)
-                self.step = "price_margin"
-                return self.margin_prompt()
             self.margin = Decimal(raw)
             if not 0 <= self.margin < 100:
                 return self.margin_prompt()
@@ -434,7 +472,7 @@ class Listings:
             return "Как часто пересчитывать цену?", [[v] for v in PERIODS] + back
         if self.step == "price_period" and value in PERIODS:
             try:
-                self.plan = await pricer.plan(self.offer, self.margin, scale=self.scale or 1, observed=self.observed)
+                self.plan = await pricer.plan(self.offer, self.margin)
             except (ApiError, ValueError) as exc:
                 self.engine.denied(exc)
                 return f"Расчёт недоступен\n\n{exc}", back
@@ -446,11 +484,6 @@ class Listings:
             return text, [["Включить автоцену"]] + back
         if self.step == "price_resume" and value == "Возобновить автоцену":
             if self.resume_rule == (pricer.rule(self.offer), *pricer.global_rule()) and pricer.valid(self.plan):
-                pricer.disable(self.offer, inherit=True)
-            return self.price_menu()
-        if self.step == "price_scale_confirm" and value == "Подтвердить цену Starvell":
-            if pricer.origin(self.offer) == "global" and pricer.valid(self.plan):
-                pricer.confirm_scale(self.offer, self.plan.scale)
                 pricer.disable(self.offer, inherit=True)
             return self.price_menu()
         if self.step == "price_confirm" and value == "Включить автоцену":

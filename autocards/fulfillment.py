@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .api import ApiError
 from .models import ContractError, marketplace
+from .starvell_pricing import payout, payout_summary
 from .plugins.suppliers.approute import AppRouteRejected
 from .plugins.suppliers.base import FailedOrder, SupplierError, Unavailable
 
@@ -37,11 +38,13 @@ class Fulfillment:
         values = order.values()
         data = {"short": order.short, "product": order.product, "buyer": order.buyer,
                 "date": values["date"], "credit": values["proceeds"]}
+        if order.platform == "Starvell" and order.revenue is not None:
+            data["payout"] = payout_summary(order.revenue)
         if order.gross is not None:
             unit = "₽" if order.currency == "RUB" else order.currency
             data["gross"] = f"{order.gross:.2f} {unit}".replace(".", ",")
-            if order.credited is not None and order.credited <= order.gross:
-                data["fees"] = f"{order.gross-order.credited:.2f} {unit}".replace(".", ",")
+            if order.revenue is not None and order.revenue <= order.gross:
+                data["fees"] = f"{order.gross-order.revenue:.2f} {unit}".replace(".", ",")
         if cost is not None:
             data.update(cost=f"${cost}", profit=self.margin(order, cost), note=self.cost_note(order))
         return json.dumps(data, ensure_ascii=False)
@@ -51,7 +54,7 @@ class Fulfillment:
         if revenue is None:
             return "нет данных о зачислении"
         price = Decimal(cost)
-        rate = self.engine.rate
+        rate = self.engine.rate_for(order.platform)
         gg = order.platform == "GGsel"
         if gg and (order.currency == "USD" or (not rate and order.estimated_usd is not None)):
             credit = order.estimated_usd if order.currency != "USD" else revenue
@@ -59,7 +62,7 @@ class Fulfillment:
             profit = net - price
             value = f"{profit * rate:+.2f} ₽" if rate else f"{profit:+.3f} USD"
         elif order.currency == "RUB" and rate:
-            net = revenue / self.engine.card_factor if gg else revenue
+            net = revenue / self.engine.card_factor if gg else payout(revenue)
             profit = net - price * rate
             value = f"{profit:+.2f} ₽"
         else:
@@ -71,8 +74,8 @@ class Fulfillment:
         lines = []
         if order.platform == "GGsel" and self.engine.card_factor > 1:
             lines.append("Вывод на карту 2%")
-        if self.engine.rate:
-            lines.append(self.engine.rate_label)
+        if self.engine.rate_for(order.platform):
+            lines.append(self.engine.rate_label if order.platform == "GGsel" else self.engine.star_rate_label)
         return "  ·  ".join(lines)
 
     def mappings(self, offer):
@@ -309,7 +312,7 @@ class Fulfillment:
         if order.platform == "GGsel":
             return await self.engine.ggsel.chat(order)
         # Only a buyer/seller conversation is suitable for sending redeemable codes.
-        ids = (await self.engine.api.chats(self.engine.seller)).get(order.buyer_id, set())
+        ids = (await self.engine.api.chats(self.engine.seller, {order.buyer_id})).get(order.buyer_id, set())
         if len(ids) != 1 or (order.chat and order.chat not in ids):
             return None
         return next(iter(ids))
@@ -319,6 +322,16 @@ class Fulfillment:
                 and order.buyer_id == row["buyer"] and order.quantity == row["quantity"])
 
     async def start_purchase(self, order, row):
+        if order.platform == "Starvell":
+            # Old instructions may exceed the new limit. Leave room for the PIN and heading.
+            try:
+                order.render(self.store.get("instruction", INSTRUCTION), 900)
+            except ValueError:
+                await self.engine.once(f"instruction/{order.id}", lambda: self.engine.telegram.send(
+                    f"Starvell · заказ #{order.short}\nЗакупка ожидает исправления текста. "
+                    "Сократите «Автоответы → После выдачи» до 900 символов с учётом подстановок. "
+                    "После исправления бот продолжит автоматически."))
+                return
         provider = self.providers.get(row["provider"])
         sku, approved = json.loads(row["options"])[row["provider"]]
         mapped = self.mappings(order.offer).get(row["provider"])
@@ -388,7 +401,8 @@ class Fulfillment:
             message = f"{heading}\n\n{code}"
             if idx == len(values)-1:
                 message += "\n\n" + current.render(self.store.get("instruction", INSTRUCTION), 1600).strip()
-            if len(message.encode("utf-16-le")) // 2 > 2048:
+            limit = 1000 if current.platform == "Starvell" else 2048
+            if len(message.encode("utf-16-le")) // 2 > limit:
                 self.hold(row, "Код и инструкция превышают лимит сообщения")
                 return
             self.db.execute("UPDATE purchases SET stage='sending' WHERE id=?", (row["id"],))
@@ -396,7 +410,7 @@ class Fulfillment:
                 if current.platform == "GGsel":
                     await self.engine.ggsel.send(chat, f"delivery/{row['reference']}/{idx}", message)
                 else:
-                    await self.engine.api.paced("/messages/send", {"chatId": chat, "content": message})
+                    await self.engine.api.send(chat, None, message)
             except ApiError as exc:
                 self.engine.denied(exc)
                 if exc.status == 429:
@@ -446,6 +460,14 @@ class Fulfillment:
             self.db.execute("""INSERT OR IGNORE INTO purchases(oid,reference,offer,buyer,quantity,history)
                                VALUES(?,?,?,?,?,?)""", (order.id, str(uuid4()), order.offer, current.buyer_id,
                                                       current.quantity, self.history_snapshot(current)))
+            row = self.row(order.id)
+        # Old Starvell jobs stored buyer's numeric ID. Only re-key a matching
+        # authenticated order, never create a second job or change its stage.
+        if (current.platform == "Starvell" and row["buyer"].isdigit() and not current.buyer_id.isdigit()
+                and current.id == row["oid"] and current.offer == row["offer"] and current.quantity == row["quantity"]
+                and self.store.get("seller") and self.store.get("starvell_public_id") == self.engine.seller):
+            self.db.execute("UPDATE purchases SET buyer=? WHERE id=? AND buyer=?",
+                            (current.buyer_id, row["id"], row["buyer"]))
             row = self.row(order.id)
         if not self.eligible(current, row):
             if row["stage"] in ("offers", "selected"):
