@@ -3,3 +3,7 @@
 data/
 __pycache__/
 *.pyc
+
+.macos/
+.DS_Store
+/AutoCards-macOS.zip

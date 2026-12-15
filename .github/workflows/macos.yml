@@ -1,0 +1,19 @@
+name: macOS
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test first install and repeat launch without credentials
+        run: |
+          cd "$RUNNER_TEMP"
+          /bin/bash "$GITHUB_WORKSPACE/Start.command" --self-test
+          /bin/bash "$GITHUB_WORKSPACE/Start.command" --help
+          test ! -f "$GITHUB_WORKSPACE/.env"
