@@ -63,12 +63,15 @@ fi
 if [ "${1:-}" = --self-test ]; then
     exec "$python" -m unittest discover -s tests -q
 fi
-if [ "$#" -eq 0 ] && [ ! -f .env ]; then
+if [ "$#" -eq 0 ] && [ ! -f .env ] && [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
     cp -n .env.example .env
     chmod 600 .env
-    echo "Создан .env. Заполните его в TextEdit, сохраните и снова откройте Start.command."
-    echo "Если переносите магазин, сначала перенесите прежние .env и папку data."
-    open -e "$PWD/.env"
-    exit 0
+    echo "Создан .env. Заполните его данными магазина и Telegram, затем сохраните."
+    if [ -t 0 ]; then
+        open -e "$PWD/.env" || echo "Откройте .env в любом текстовом редакторе."
+        read -r -p "После сохранения нажмите Enter для запуска бота или Ctrl+C для выхода. "
+    else
+        exit 1
+    fi
 fi
 exec "$python" -m autocards "$@"
