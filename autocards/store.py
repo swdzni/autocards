@@ -40,6 +40,12 @@ class Store:
             INSERT OR IGNORE INTO commands VALUES ('!позвать','Продавцу передан ваш вызов по заказу #{order}.');
             INSERT OR IGNORE INTO settings VALUES ('review','Спасибо за покупку! {date} вы приобрели «{product}».');
         """)
+        if "origin" not in {r[1] for r in self.db.execute("PRAGMA table_info(price_rules)")}:
+            self.db.execute("ALTER TABLE price_rules ADD COLUMN origin TEXT NOT NULL DEFAULT 'individual'")
+        if "checked_at" not in {r[1] for r in self.db.execute("PRAGMA table_info(price_rules)")}:
+            self.db.execute("ALTER TABLE price_rules ADD COLUMN checked_at REAL")
+        if "history" not in {r[1] for r in self.db.execute("PRAGMA table_info(purchases)")}:
+            self.db.execute("ALTER TABLE purchases ADD COLUMN history TEXT")
         if "receipt_title" not in {r[1] for r in self.db.execute("PRAGMA table_info(purchases)")}:
             self.db.execute("ALTER TABLE purchases ADD COLUMN receipt_title TEXT")
         if "rejected_reference" not in {r[1] for r in self.db.execute("PRAGMA table_info(purchases)")}:
@@ -100,8 +106,8 @@ class Store:
         """Put the chosen denomination before long product titles on mobile."""
         if not offer.startswith("ggsel:"):
             return "Starvell · " + (f"{label[:48]} · {offer[:8]}" if label else offer[:64])
-        title = self.listing(offer).splitlines()[0].removeprefix("GGsel · ")
-        parts = title.rsplit(" · ", offer.count(":") - 1)
+        title = self.listing(offer).splitlines()[0].removeprefix("GGsel · ").strip()
+        parts = [part.strip() for part in title.rsplit(" · ", offer.count(":") - 1)]
         if len(parts) > 1:
             title = " · ".join([*parts[1:], "GGsel", parts[0]])
         else:

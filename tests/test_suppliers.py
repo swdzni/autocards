@@ -572,3 +572,14 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.tg.send.assert_awaited_once()
         self.assertIn("Успешная выдача", self.tg.send.await_args.args[0])
         self.assertEqual(len(self.charges), 1)
+
+    async def test_history_keeps_order_after_unbinding(self):
+        await self.select("dpgame")
+        await self.engine.accept(self.order)
+        self.store.unbind_supplier("lot1", "dpgame")
+        self.store.db.execute("UPDATE purchases SET receipt_title=NULL")
+        self.store.db.execute("DELETE FROM purchase_cards")
+        _, buttons = await self.owner_menu("Заказы")
+        detail, _ = await self.owner_menu(buttons[0][0])
+        for value in ("Starvell · #A1", "Gift card × 2", "К зачислению · 230,00 ₽", "DPGame", "Закупка · $"):
+            self.assertIn(value, detail)

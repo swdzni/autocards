@@ -1,3 +1,4 @@
+import asyncio
 import time
 import unittest
 from decimal import Decimal
@@ -64,6 +65,11 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
             if self.reject:
                 return web.Response(status=502)
             if path == "/gg/v2/offers/123":
+                if getattr(self, "patch_error", None):
+                    if getattr(self, "external_edit", False):
+                        self.variants[1]["price"] = 88
+                    return web.json_response({"errors": {"currency": ["Проверьте валюту"]},
+                                              "token": "private-data"}, status=self.patch_error)
                 self.base = body["price"]
             elif path == "/gg/v2/offers/123/options/5/variants":
                 self.variants[1].update(body["variants"][0])
@@ -89,7 +95,7 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
     async def enable(self, key, margin="20", observed=None):
         plan = await self.pricer.plan(key, Decimal(margin), observed=observed)
         self.pricer.configure(plan, Decimal(margin), 900)
-        await self.pricer.tick(key)
+        self.assertLessEqual(self.pricer.rule(key)[3], time.time())
         self.assertFalse(self.changes)
         return plan
 
@@ -97,7 +103,7 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
         plan = await self.enable(self.key)
         self.assertEqual(plan.target, 113)
         await self.due(self.key)
-        self.assertEqual(self.changes[0], ("PATCH", "/gg/v2/offers/123", {"price": 113}))
+        self.assertEqual(self.changes[0], ("PATCH", "/gg/v2/offers/123", {"price": 113, "currency": "RUB"}))
         self.assertEqual(self.changes[1][0], "POST")
         self.assertEqual(self.base + self.variants[1]["price"], 190)
         await self.due(self.key)
@@ -208,3 +214,194 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
         await self.admin.callback(query)
         self.assertIn("устарел", self.telegram[-1][1]["text"])
         self.assertEqual(len([r for r in self.telegram if r[0] == "/tg/sendMessage"]), 1)
+
+    async def menu(self, text):
+        return await self.admin.receive({"message": {"chat": {"type": "private", "id": 9}, "from": {"id": 9}, "text": text}})
+
+    async def test_directory_callbacks_with_spaces(self):
+        for key, size in [(self.key, 50), (self.other, 100)]:
+            self.store.db.execute("INSERT INTO gg_listings(offer,url,title,category) VALUES(?,?,?,'Roblox')",
+                                  (key, "https://ggsel.net/catalog/product/a-123", f"Roblox  · {size} Robux "))
+        for size in (50, 100):
+            await self.admin.present(await self.menu("Объявления"))
+            token = next(t for t, label in self.admin.navigation.items() if f"{size} Robux" in label)
+            await self.admin.callback({"id": "q", "from": {"id": 9}, "data": token,
+                "message": {"chat": {"type": "private", "id": 9}, "message_id": 45}})
+            self.assertEqual(self.admin.listings.step, "card")
+            self.assertIn(f"{size} Robux", self.telegram[-1][1]["text"])
+
+    async def test_inheritance_and_starvell_scale(self):
+        await self.enable(self.other, "35")
+        for value in ("Настройки выдачи", "Общая автоцена", "Настроить общую автоцену", "30%", "1 час"):
+            await self.menu(value)
+        self.assertIsNone(self.pricer.rule(self.key))
+        await self.menu("Включить общую автоцену")
+        self.assertEqual(self.pricer.rule(self.key)[:2], ("30", 3600))
+        self.assertEqual(self.pricer.rule(self.other)[:2], ("35", 900))
+        self.assertEqual(self.pricer.rule("lot")[1], 0)
+        _, buttons = await self.menu("Объявления Starvell")
+        await self.menu(buttons[0][0])
+        for value in ("Автоцена", "Сверить цену Starvell", "99", "Подтвердить цену Starvell"):
+            await self.menu(value)
+        self.assertEqual(self.pricer.rule("lot")[:3], ("30", 3600, 100))
+        text, _ = await self.menu("Показать расчёт цены")
+        self.assertIn("115,00 ₽", text)
+        self.assertFalse(self.changes)
+        self.pricer.disable(self.key)
+        self.pricer.set_global(40, 900)
+        self.assertEqual(self.pricer.rule(self.key)[1], 0)
+        self.assertEqual(self.pricer.rule("lot")[:3], ("40", 900, 100))
+        self.pricer.disable(self.key, inherit=True)
+        self.assertEqual(self.pricer.rule(self.key)[:2], ("40", 900))
+        self.store.bind_suppliers("ggsel:456", [("dpgame", "7", "")])
+        self.pricer.sync_global()
+        self.assertEqual(self.pricer.origin("ggsel:456"), "global")
+        self.pricer.set_global(0, 0)
+        self.assertIsNone(self.pricer.rule("lot"))
+        self.assertEqual(self.pricer.origin(self.other), "individual")
+        self.assertFalse(self.changes)
+
+    async def test_order_views_and_settings(self):
+        for oid, stage in (("ggsel:111", "done"), ("ggsel:222", "cancelled"), ("xyz", "done")):
+            self.store.db.execute("""INSERT INTO purchases(oid,reference,offer,buyer,quantity,provider,stage,remote)
+                                  VALUES(?,?,?,'1',1,'dpgame',?,'remote-id')""",
+                                  (oid,oid,self.key if oid.startswith("ggsel") else "lot",stage))
+        text, buttons = await self.menu("Заказы GGsel")
+        self.assertIn("111", text)
+        self.assertNotIn("222", text)
+        self.assertNotIn("xyz", text)
+        self.assertNotIn("remote-id", text)
+        text, _ = await self.menu(buttons[0][0])
+        self.assertIn("remote-id", text)
+        self.assertIn("DPGame", text)
+        for action in ("Настройки выдачи", "Основной поставщик", "Самый дешёвый",
+                       "🟢 Подтверждение включено"):
+            _, buttons = await self.menu(action)
+        self.assertIn(["🔴 Подтверждение выключено"], buttons)
+        self.assertEqual(self.store.get("supplier_mode"), "auto")
+        await self.menu("🔴 Подтверждение выключено")
+        self.assertEqual(self.store.get("supplier_mode"), "manual")
+        for action in ("Автоответы", "Команды чата", "После выдачи", "Изменить сообщение", "Спасибо!"):
+            await self.menu(action)
+        self.assertEqual(self.store.get("instruction"), "Спасибо!")
+
+    async def test_changes_wake_sleeping_scheduler(self):
+        self.engine.connected("GGsel")
+        worker = asyncio.create_task(self.pricer.run())
+        async def completed():
+            for _ in range(150):
+                if all(self.pricer.rule(k)[3] > time.time() for k in (self.key, self.other)):
+                    return
+                await asyncio.sleep(.02)
+            self.fail("Проверка не запустилась сразу")
+        try:
+            await asyncio.sleep(.01)
+            self.pricer.set_global(20, 900)
+            self.assertIn("В очереди", self.pricer.timing())
+            await completed()
+            self.assertEqual(self.base, 113)
+            text, _ = await self.menu("Обновить данные автоцены")
+            self.assertIn("Последняя проверка", text)
+            self.assertIn("МСК", text)
+            self.assertNotIn("ещё не было", text)
+            self.assertIn("Следующая", self.pricer.timing(self.other))
+            writes = len(self.changes)
+            self.pricer.set_global(20, 3600)
+            await completed()
+            self.assertEqual(writes, len(self.changes))
+            self.assertGreater(self.pricer.rule(self.key)[3], time.time() + 3590)
+            self.assertIn("Без изменений", self.pricer.rule(self.key)[4])
+            await self.enable_now_individual()
+            await completed()
+            self.assertEqual(self.base + self.variants[1]["price"], 129)
+            self.assertIn("МСК", self.pricer.timing(self.other))
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def enable_now_individual(self):
+        plan = await self.pricer.plan(self.other, Decimal(30))
+        self.pricer.configure(plan, Decimal(30), 86400)
+
+    async def test_starvell_reuses_units_and_immediate_update(self):
+        await self.enable("lot", observed=Decimal(99))
+        await self.pricer.tick("lot")
+        self.assertEqual(self.star_price, "10000")
+        _, buttons = await self.menu("Объявления Starvell")
+        await self.menu(buttons[0][0])
+        text, _ = await self.menu("Автоцена")
+        self.assertIn("МСК", text)
+        text, _ = await self.menu("Настроить автоцену")
+        self.assertIn("Целевая маржа", text)
+        await self.menu("30%")
+        text, _ = await self.menu("1 час")
+        self.assertIn("сразу", text)
+        await self.menu("Включить автоцену")
+        await self.pricer.tick("lot")
+        self.assertEqual(self.star_price, "11500")
+
+    async def test_old_orders_use_same_layout_without_replaying_receipts(self):
+        for oid, offer, title in (
+            ("abc", "lot", None),
+            ("ggsel:456", self.key, "GGsel · #456 · Amy\nRoblox × 1\nПосле комиссий: 81,72 ₽\n"
+             "Закупка 0.599 USD · прибыль ≈ $0.39 · маржа 39%")):
+            self.store.db.execute("""INSERT INTO purchases(oid,reference,offer,buyer,quantity,provider,stage,
+                receipt_title,sent,options,delivery) VALUES(?,?,?,'1',1,'dpgame','done',?,1,
+                '{"dpgame":["42","0.599"]}','PRIVATE-CODE')""", (oid,oid,offer,title))
+        text, buttons = await self.menu("Заказы")
+        self.assertEqual(text.count("Roblox × 1"), 2)
+        for button in buttons[:2]:
+            detail, _ = await self.menu(button[0])
+            self.assertIn("Поставщик · DPGame", detail)
+            self.assertIn("Закупка · $0.599", detail)
+            self.assertNotIn("PRIVATE-CODE", detail)
+            if "Starvell" in detail:
+                self.assertIn("Прибыль · нет данных", detail)
+            else:
+                self.assertIn("Прибыль · ≈ $0.39", detail)
+            await self.menu("‹ К заказам")
+        self.assertIsNone(self.engine.fulfillment.row("abc")["receipt_title"])
+        self.assertFalse(self.telegram)
+
+    async def test_base_validation_failure_restores_sibling_and_requires_resume(self):
+        self.supplier.quote.return_value = Decimal("0.5")
+        self.pricer.set_global(20, 900)
+        self.patch_error = 422
+        await self.pricer.tick(self.key)
+        self.assertEqual([x[0] for x in self.changes], ["POST", "PATCH", "POST"])
+        self.assertEqual(self.base + self.variants[1]["price"], 190)
+        status = self.pricer.rule(self.key)[4]
+        self.assertIn("Проверьте валюту", status)
+        self.assertIn("восстановлены", status)
+        self.assertNotIn("private-data", status)
+        self.assertEqual(self.pricer.rule(self.key)[1], 0)
+        self.patch_error = None
+        _, buttons = await self.menu("Объявления GGsel")
+        await self.menu(buttons[0][0])
+        _, buttons = await self.menu("Автоцена")
+        self.assertIn(["Проверить и возобновить"], buttons)
+        await self.menu("Проверить и возобновить")
+        self.assertEqual(self.pricer.rule(self.key)[1], 0)
+        await self.menu("Возобновить автоцену")
+        await self.pricer.tick(self.key)
+        self.assertEqual(self.pricer.rule(self.key)[1], 900)
+        self.assertEqual(self.base, 57)
+        self.assertEqual(self.base + self.variants[1]["price"], 190)
+
+    async def test_no_compensation_after_external_edit(self):
+        self.supplier.quote.return_value = Decimal("0.5")
+        await self.enable(self.key)
+        self.patch_error = 422
+        self.external_edit = True
+        await self.pricer.tick(self.key)
+        self.assertEqual(len(self.changes), 2)
+        self.assertEqual(self.variants[1]["price"], 88)
+        self.assertIn("вручную", self.pricer.rule(self.key)[4])
+
+    async def test_no_compensation_after_uncertain_patch(self):
+        self.supplier.quote.return_value = Decimal("0.5")
+        await self.enable(self.key)
+        self.patch_error = 502
+        await self.pricer.tick(self.key)
+        self.assertEqual(len(self.changes), 2)
+        self.assertEqual(self.pricer.rule(self.key)[1], 0)

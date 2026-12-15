@@ -105,6 +105,39 @@ def parse_order(content, invoice, seller):
                  statuses[state], None, paid, None, quantity, available, currency, net, gross)
 
 
+def price_validation_error(body):
+    """Expose validation messages for price requests without logging raw responses."""
+    fallback = "GGsel отклонил параметры цены, подробностей нет"
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeError):
+        return fallback
+    if not isinstance(data, dict):
+        return fallback
+    messages = []
+
+    def collect(value, field="", depth=0):
+        if depth > 4 or len(messages) >= 4:
+            return
+        if isinstance(value, list):
+            for entry in value[:4]:
+                collect(entry, field, depth+1)
+        elif isinstance(value, dict):
+            for key, entry in value.items():
+                if key in ("message", "detail", "description", "error", "errors", "code", "field"):
+                    collect(entry, field, depth+1)
+                elif re.fullmatch(r"(?:price|currency|variants|category_id|offer|base|value|discount_type|impact_type)(?:[.\[\]\d_a-z]*)", key):
+                    collect(entry, key, depth+1)
+        elif isinstance(value, (str, int)):
+            text = " ".join(str(value).split())
+            text = re.sub(r"(?i)(?:bearer|token|key|authorization|password)\s*[:= ]\s*\S+|https?://\S+|\S+@\S+|[a-zA-Z0-9_-]{24,}", "…", text)
+            if text:
+                messages.append((field + " · " if field else "") + text[:160])
+
+    collect(data)
+    return " / ".join(dict.fromkeys(messages))[:360] or fallback
+
+
 class GGsel:
     base = "https://seller.ggsel.com/api_sellers"
 
@@ -146,7 +179,10 @@ class GGsel:
                     delay = response.headers.get("Retry-After", "")
                     self.next_request = max(self.next_request, time.monotonic() + (int(delay) if delay.isdigit() else 60))
                 if not 200 <= response.status < 300:
-                    raise ApiError("GGsel", path, response.status)
+                    reason = None
+                    if response.status == 422 and body is not None and path.startswith("/v2/offers/"):
+                        reason = price_validation_error(await response.read()).replace(self.key, "…")
+                    raise ApiError("GGsel", path, response.status, reason)
                 data = json.loads(await response.read(), parse_float=Decimal)
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             detail = "некорректный JSON" if isinstance(exc, ValueError) else type(exc).__name__
@@ -231,8 +267,12 @@ class GGsel:
             options.append(option)
         return options
 
-    async def change_base(self, product, value):
-        await self.request(f"/v2/offers/{number(product)}", method="PATCH", body={"price": float(value)})
+    async def change_base(self, product, value, currency):
+        if currency not in ("RUB", "USD"):
+            raise ContractError("Неизвестная валюта объявления GGsel")
+        price = int(value) if value == int(value) else float(value)
+        await self.request(f"/v2/offers/{number(product)}", method="PATCH",
+                           body={"price": price, "currency": currency})
 
     async def change_variants(self, product, option, variants):
         await self.request(f"/v2/offers/{number(product)}/options/{number(option)}/variants",

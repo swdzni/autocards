@@ -6,12 +6,13 @@ import time
 
 from .plugins.suppliers.base import CatalogEntry, SupplierError, Unavailable, matches
 
-from .fulfillment import CARD_STATUS, INSTRUCTION
+from .fulfillment import INSTRUCTION
+from .pricing import PERIODS
 from .models import offer_id, validate_template
 
 
 BRANDS = {"dpgame": "DPGame", "approute": "AppRoute", "fazercards": "FazerCards"}
-BUTTONS = [["Основной поставщик", "Режим выдачи"], ["Инструкция покупателю", "Журнал закупок"], ["Где отвечать", "Меню"]]
+BUTTONS = [["Настройки выдачи", "Меню"]]
 
 
 class SupplierMenu:
@@ -128,6 +129,45 @@ class SupplierMenu:
         self.page = 0
         return self.page_view()
 
+    def instruction_view(self):
+        message = self.flow.store.get("instruction", INSTRUCTION)
+        return ("После выдачи\n\nПокупатель получит этот текст вместе с последним кодом.\n\n" + message,
+                [["Изменить сообщение"], ["Команды чата", "Автоответы"], ["Меню"]])
+
+    def global_menu(self):
+        self.step = None
+        pricer = self.flow.engine.pricer
+        pricer.sync_global()
+        margin, period = pricer.global_rule()
+        interval = next((name for name, seconds in PERIODS.items() if seconds == period), None)
+        status = f"{margin}% · {interval}" if period else "Выключена"
+        counts = dict(self.flow.db.execute("SELECT origin,count(*) FROM price_rules GROUP BY origin"))
+        waiting = self.flow.db.execute("SELECT count(*) FROM price_rules WHERE scale=0").fetchone()[0]
+        text = (f"Общая автоцена · {status}\n\n"
+                "Для всех текущих и новых объявлений с поставщиком. Индивидуальные правила и исключения сохраняются."
+                f"\n\nОбщих · {counts.get('global',0)}   Личных · {counts.get('individual',0)}   Исключено · {counts.get('off',0)}")
+        buttons = [["Настроить общую автоцену"]]
+        if period:
+            text += "\n\n" + pricer.timing()
+            buttons.insert(0, ["Обновить данные автоцены"])
+        if waiting:
+            text += (f"\n\nStarvell · ждут ввода цены ({waiting})\n"
+                     "В карточке нажмите «Автоцена» → «Ввести цену Starvell». Это нужно один раз, "
+                     "чтобы отличить рубли от копеек.")
+            buttons.insert(0, ["Объявления Starvell"])
+        if period:
+            buttons.append(["Отключить общую автоцену"])
+        return text, buttons + [["Объявления", "Настройки выдачи"], ["Меню"]]
+
+    def recheck_buttons(self):
+        self.rechecks = {
+            f"Сверить и вернуть к выбору · {oid}": (oid, reference)
+            for oid, reference in self.flow.db.execute("""SELECT oid,reference FROM purchases
+                WHERE provider='approute' AND stage='hold' AND reference=rejected_reference
+                  AND sent=0 AND delivery IS NULL AND remote IS NULL ORDER BY id DESC""")
+        }
+        return [[label] for label in self.rechecks]
+
     def handle(self, value):
         store = self.flow.store
         providers = self.flow.providers
@@ -136,9 +176,43 @@ class SupplierMenu:
             mode = "автоматический" if store.get("supplier_mode") == "auto" else "с подтверждением"
             default = store.get("default_supplier")
             primary = "Самый дешёвый" if default == "cheapest" else BRANDS.get(default, default or "не выбран")
-            text = f"Настройки выдачи\n\nРежим · {mode}\nПоставщик · {primary}\n{self.flow.engine.rate_label}"
-            return text, BUTTONS[:-1] + [["Курс и вывод"]] + BUTTONS[-1:]
+            toggle = "🔴 Подтверждение выключено" if mode == "автоматический" else "🟢 Подтверждение включено"
+            text = (f"Настройки\n\nПоставщик · {primary}\nРежим · {mode}\n\n"
+                    "При выключенном подтверждении новые заказы оплачиваются автоматически.")
+            return text, [["Основной поставщик"], [toggle], ["Курс и вывод", "Общая автоцена"], ["Меню"]]
+        if value in ("🔴 Подтверждение выключено", "🟢 Подтверждение включено"):
+            auto = value.startswith("🟢")
+            if auto and (not providers or store.get("default_supplier") not in {*providers, "cheapest"}):
+                return "Сначала выберите основного поставщика.", [["Основной поставщик"]] + BUTTONS
+            if (store.get("supplier_mode") == "auto") != auto:
+                store.put("auto_since", time.time())
+                store.put("supplier_mode", "auto" if auto else "manual")
+            return self.handle("Настройки выдачи")
+        if value == "Отключить общую автоцену":
+            self.flow.engine.pricer.set_global(0, 0)
+            return self.global_menu()
+        if value == "Настроить общую автоцену":
+            self.step = "global_margin"
+            return "Какую маржу оставить после комиссий? Введите процент от 0 до 99,99.", [["20%", "30%", "40%"]] + BUTTONS
+        if self.step == "global_margin":
+            raw = value.removesuffix("%").replace(",", ".")
+            if not re.fullmatch(r"[0-9]{1,2}(?:[.][0-9]{1,2})?", raw):
+                return "Введите процент, например 35 или 32,5.", BUTTONS
+            self.margin = Decimal(raw)
+            self.step = "global_period"
+            return "Как часто обновлять цены?", [[label] for label in PERIODS] + BUTTONS
+        if self.step == "global_period" and value in PERIODS:
+            self.period = PERIODS[value]
+            self.step = "global_confirm"
+            return (f"Маржа {self.margin}% · {value}\n\nПосле подтверждения бот сразу пересчитает и обновит цены. Затем — раз в {value}. "
+                    "Правило охватит текущие и будущие привязки без личных настроек. "
+                    "Для Starvell один раз укажите текущую цену продавца. Выключение общего правила сохраняет личные.",
+                    [["Включить общую автоцену"]] + BUTTONS)
+        if self.step == "global_confirm" and value == "Включить общую автоцену":
+            self.flow.engine.pricer.set_global(self.margin, self.period)
+            return self.global_menu()
         if self.step == "withdrawal":
+            value = {"авто":"Авто · GGsel", "карта":"Карта · 2%", "без комиссии":"Без комиссии вывода"}.get(value.lower(), value)
             if value in ("Авто · GGsel", "Сбросить курс"):
                 store.put("manual_conversion", "auto")
             elif value in ("Карта · 2%", "Без комиссии вывода"):
@@ -154,9 +228,13 @@ class SupplierMenu:
             self.step = "withdrawal"
             engine = self.flow.engine
             fee = "карта 2%" if engine.card_factor > 1 else "без комиссии"
-            return (f"Курс и вывод\n\n{engine.rate_label}\nВывод GGsel · {fee}\n\n"
-                    "Авто · по ценам товара в ₽ и $ раз в час. Для ручного курса отправьте рубли за $1.",
-                    [["Авто · GGsel"], ["Карта · 2%", "Без комиссии вывода"], ["Настройки выдачи", "Меню"]])
+            return (f"Курс и вывод\n\n{engine.rate_label}\n"
+                    "Автокурс обновляется раз в час по ценам товара GGsel в ₽ и $.\n\n"
+                    f"GGsel · комиссии категории и оплаты, затем {fee}.\n"
+                    "Starvell · берём цену продавца до вывода. Дополнительные удержания не учтены.\n\n"
+                    "Для обеих площадок этот курс переводит закупку в рубли. "
+                    "Чтобы задать его вручную, введите число, например 83,50. Для возврата к автокурсу напишите авто.\n"
+                    "Для вывода GGsel напишите карта или без комиссии.", BUTTONS)
         if self.step == "confirm_sku":
             if value == "Новый поиск":
                 self.step = "search"
@@ -187,7 +265,7 @@ class SupplierMenu:
                 raise ValueError("Выберите подключённого поставщика")
             store.put("default_supplier", name)
             self.step = None
-            return "Основной поставщик сохранён.", BUTTONS
+            return self.handle("Настройки выдачи")
         if self.step == "instruction":
             validate_template(value, 1600)
             store.put("instruction", value)
@@ -217,27 +295,9 @@ class SupplierMenu:
             return "Введите текст после кодов. Сейчас:\n" + store.get("instruction", INSTRUCTION), [["Меню"]]
         if value == "Повторить запросы выбора":
             self.flow.db.execute("UPDATE purchases SET revision=revision+1,options='{}' WHERE stage='offers'")
-            return "Бот повторно пришлёт предложения на следующем опросе.", BUTTONS
+            return "Бот повторно пришлёт предложения на следующем опросе.", [["Заказы", "Меню"]]
         if value == "Журнал закупок":
-            rows = self.flow.db.execute("""SELECT oid,stage,provider,remote,reason FROM purchases ORDER BY id DESC LIMIT 20""")
-            lines = [" · ".join(filter(None, (oid, CARD_STATUS.get(stage, "Ожидает выбора поставщика"),
-                                               provider, remote, reason)))[:175] for oid, stage, provider, remote, reason in rows]
-            waiting = self.flow.db.execute("SELECT COUNT(*) FROM purchases WHERE stage='offers'").fetchone()[0]
-            text = "\n".join(lines) or "Закупок пока нет."
-            buttons = []
-            self.rechecks = {
-                f"Сверить и вернуть к выбору · {oid}": (oid, reference)
-                for oid, reference in self.flow.db.execute("""SELECT oid,reference FROM purchases
-                    WHERE provider='approute' AND stage='hold' AND reference=rejected_reference
-                      AND sent=0 AND delivery IS NULL AND remote IS NULL ORDER BY id DESC LIMIT 20""")
-            }
-            if self.rechecks:
-                self.step = "recheck"
-                text += ("\n\nПосле отказа AppRoute можно проверить историю и вернуть ручной выбор. "
-                         "Если уже выдали товар вручную, не покупайте его повторно.")
-                buttons.extend([[label] for label in self.rechecks])
-            if waiting:
-                text += f"\n\nЖдут выбора: {waiting}. Можно повторно прислать кнопки с ценами для этих заказов."
-                buttons.append(["Повторить запросы выбора"])
-            return text, buttons + [["Настройки выдачи", "Меню"]] if buttons else BUTTONS
+            buttons = self.recheck_buttons()
+            self.step = "recheck"
+            return "История выдачи теперь в заказах.", buttons + [["Заказы", "Меню"]]
         return None

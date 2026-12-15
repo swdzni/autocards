@@ -33,6 +33,19 @@ class Fulfillment:
         self.providers = providers
         self.cards_lock = asyncio.Lock()
 
+    def history_snapshot(self, order, cost=None):
+        values = order.values()
+        data = {"short": order.short, "product": order.product, "buyer": order.buyer,
+                "date": values["date"], "credit": values["proceeds"]}
+        if order.gross is not None:
+            unit = "₽" if order.currency == "RUB" else order.currency
+            data["gross"] = f"{order.gross:.2f} {unit}".replace(".", ",")
+            if order.credited is not None and order.credited <= order.gross:
+                data["fees"] = f"{order.gross-order.credited:.2f} {unit}".replace(".", ",")
+        if cost is not None:
+            data.update(cost=f"${cost}", profit=self.margin(order, cost), note=self.cost_note(order))
+        return json.dumps(data, ensure_ascii=False)
+
     def margin(self, order, cost):
         revenue = order.revenue
         if revenue is None:
@@ -114,7 +127,7 @@ class Fulfillment:
         text = (f"Проверьте заказ {row['oid']} ({row['provider']}). {row['reason']}. "
                 f"{label}: {row['remote'] or row['reference']}.")
         if row["rejected_reference"] == row["reference"]:
-            text += "\nСверить отказ AppRoute можно в «Настройки выдачи» → «Журнал закупок»."
+            text += "\nСверить отказ AppRoute можно в «Заказы» → карточка заказа."
         await self.engine.once(key, lambda: self.engine.telegram.send(text))
 
     async def reopen_approute(self, oid, reference):
@@ -400,8 +413,8 @@ class Fulfillment:
             summary += " · " + margin
         if self.cost_note(order):
             summary += "\n" + self.cost_note(order)
-        self.db.execute("UPDATE purchases SET stage='done',delivery=NULL,receipt_title=? WHERE id=?",
-                        (summary[:2000], row["id"]))
+        self.db.execute("UPDATE purchases SET stage='done',delivery=NULL,receipt_title=?,history=? WHERE id=?",
+                        (summary[:2000], self.history_snapshot(order, cost), row["id"]))
         self.db.execute("UPDATE purchase_cards SET title=? WHERE job=?", (summary[:2000], row["id"]))
         logging.info("Заказ %s: доставка подтверждена, отправлено кодов: %s", order.id, len(values))
 
@@ -430,8 +443,9 @@ class Fulfillment:
                 return
             if not current.quantity:
                 raise ContractError("В заказе отсутствует корректное количество")
-            self.db.execute("""INSERT OR IGNORE INTO purchases(oid,reference,offer,buyer,quantity)
-                               VALUES(?,?,?,?,?)""", (order.id, str(uuid4()), order.offer, current.buyer_id, current.quantity))
+            self.db.execute("""INSERT OR IGNORE INTO purchases(oid,reference,offer,buyer,quantity,history)
+                               VALUES(?,?,?,?,?,?)""", (order.id, str(uuid4()), order.offer, current.buyer_id,
+                                                      current.quantity, self.history_snapshot(current)))
             row = self.row(order.id)
         if not self.eligible(current, row):
             if row["stage"] in ("offers", "selected"):

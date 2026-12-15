@@ -108,7 +108,7 @@ class Listings:
         title = f"Отслеживаемые объявления: {len(rows)}"
         if self.platform:
             title = f"{self.platform} — {self.engine.connections[self.platform]}\n" + title
-        return title, buttons + [["Добавить объявление"], ["Площадки", "Меню"]]
+        return title, buttons + [["Добавить объявление"], ["Объявления Starvell", "Объявления GGsel"], ["Настройки объявлений"], ["Объявления" if self.platform else "Площадки", "Меню"]]
 
     def card(self, notice=None):
         items = {name: (label, sku) for name, label, sku in self.db.execute(
@@ -143,8 +143,16 @@ class Listings:
             else:
                 lines.append(f"{brand}  ·  {label or sku}" if name in self.providers else f"{brand} · отключён")
         if items or self.engine.pricer.rule(self.offer):
+            self.engine.pricer.sync_global()
             rule = self.engine.pricer.rule(self.offer)
             state = f"{rule[0]}%" if rule and rule[1] else ("пауза" if rule else "выкл.")
+            origin = self.engine.pricer.origin(self.offer)
+            if origin == "off":
+                state = "выкл."
+            elif rule and not rule[2]:
+                state = "введите цену продавца"
+            elif origin == "global":
+                state += " · общая"
             lines.append(f"\nАвтоцена · {state}")
             buttons.append(["Автоцена", "Расчёт"] if self.pricing else ["Автоцена"])
         elif self.pricing:
@@ -322,37 +330,99 @@ class Listings:
 
     def price_menu(self):
         self.step = "price_menu"
-        rule = self.engine.pricer.rule(self.offer)
-        title = self.store.listing(self.offer).splitlines()[0]
+        pricer = self.engine.pricer
+        pricer.sync_global()
+        rule = pricer.rule(self.offer)
+        origin = pricer.origin(self.offer)
+        title = self.store.listing_label(self.offer)
         text = f"Автоцена · {title}\n\n"
         buttons = [["Настроить автоцену"]]
-        if rule:
+        if rule and origin != "off":
             interval = next((name for name, seconds in PERIODS.items() if seconds == rule[1]), "пауза")
-            text += f"Маржа {rule[0]}%  ·  {interval}\n{rule[4]}"
+            kind = "Общая" if origin == "global" else "Индивидуальная"
+            text += f"{kind} · {rule[0]}% · {interval}\n{rule[4]}"
+            text += "\n" + pricer.timing(self.offer)
+            if not rule[2]:
+                buttons.insert(0, ["Сверить цену Starvell"])
+            if rule[1]:
+                buttons.append(["Показать расчёт цены", "Обновить данные позиции"])
+            elif origin == "global" and rule[2] and pricer.global_rule()[1]:
+                buttons.insert(0, ["Проверить и возобновить"])
             buttons.append(["Отключить автоцену"])
         else:
-            text += "Выключена. Сначала покажу расчёт."
+            text += "Выключена вручную." if origin == "off" else "Выключена. Сначала покажу расчёт."
+        if origin != "global" and pricer.global_rule()[1]:
+            buttons.append(["Вернуть общую автоцену"])
+        if marketplace(self.offer) == "Starvell":
+            text += ("\n\nЦена продавца = закупка в $ × курс ÷ (1 − маржа). Округление вверх до рубля. "
+                     "Например, при закупке 60 ₽ и марже 40% цена составит 100 ₽ до вывода.\n" + self.engine.rate_label)
+            if self.engine.stopped["Starvell"].is_set() or not self.engine.api:
+                text += "\nStarvell отключён. Обновления приостановлены."
         return text, buttons + [["К объявлению", "Меню"]]
+
+    @staticmethod
+    def star_prompt():
+        return ("Текущая цена Starvell\n\nОткройте объявление в кабинете и введите вашу цену продавца "
+                "в рублях, например 99 или 99,50.\n\nБот сравнит её с числом из API. "
+                "Например, 99 ₽ могут быть записаны как 99 рублей или 9900 копеек. "
+                "Это разовая проверка, чтобы не ошибиться в 100 раз. Сначала покажу расчёт.")
 
     async def price_action(self, value):
         pricer = self.engine.pricer
         back = [["К объявлению", "Меню"]]
         if self.step == "price_menu":
+            if value == "Показать расчёт цены":
+                rule = pricer.rule(self.offer)
+                if not rule or not rule[1]:
+                    return self.price_menu()
+                try:
+                    plan = await pricer.plan(self.offer, Decimal(rule[0]), scale=rule[2])
+                    text = f"Расчёт · маржа {rule[0]}%\n\n{plan.summary()}\n\nЦена на площадке не изменена."
+                except (ApiError, ValueError) as exc:
+                    self.engine.denied(exc)
+                    text = f"Расчёт недоступен\n\n{exc}"
+                return text, [["Автоцена"]] + back
+            if value == "Проверить и возобновить":
+                rule = pricer.rule(self.offer)
+                margin, period = pricer.global_rule()
+                if not period or not rule or rule[1] or not rule[2] or pricer.origin(self.offer) != "global":
+                    return self.price_menu()
+                self.plan = await pricer.plan(self.offer, Decimal(margin), scale=rule[2])
+                self.resume_rule = (rule, margin, period)
+                self.step = "price_resume"
+                return (f"Возобновить автоцену · {margin}%\n\n{self.plan.summary()}\n\n"
+                        "Проверьте цены всех номиналов. После подтверждения бот сразу начнёт обновление.",
+                        [["Возобновить автоцену"]] + back)
+            if value == "Вернуть общую автоцену":
+                pricer.disable(self.offer, inherit=True)
+                return self.price_menu()
+            if value == "Сверить цену Starvell" and pricer.origin(self.offer) == "global":
+                self.step = "price_global_current"
+                return self.star_prompt(), back
             if value == "Отключить автоцену":
                 pricer.disable(self.offer)
                 return self.price_menu()
             if value != "Настроить автоцену":
                 return self.price_menu()
             self.observed = None
-            if marketplace(self.offer) == "Starvell":
+            self.scale = int(self.store.get("price_scale/" + self.offer, 0))
+            if marketplace(self.offer) == "Starvell" and not self.scale:
                 self.step = "price_current"
-                return "Проверка цены Starvell\n\nВведите текущую цену продавца в рублях из кабинета для сверки единиц API.", back
+                return self.star_prompt(), back
             self.step = "price_margin"
             return self.margin_prompt()
-        if self.step in ("price_current", "price_margin"):
+        if self.step in ("price_current", "price_margin", "price_global_current"):
             raw = value.strip().removesuffix("%").replace(",", ".")
             if not re.fullmatch(r"[0-9]{1,9}(?:[.][0-9]{1,2})?", raw):
                 return "Введите число, например 35 или 32,5.", back
+            if self.step == "price_global_current":
+                margin, period = pricer.global_rule()
+                if not period or pricer.origin(self.offer) != "global":
+                    return self.price_menu()
+                plan = await pricer.plan(self.offer, Decimal(margin), observed=Decimal(raw))
+                self.plan = plan
+                self.step = "price_scale_confirm"
+                return plan.summary() + "\n\nСразу обновить цену и включить общее расписание?", [["Подтвердить цену Starvell"]] + back
             if self.step == "price_current":
                 self.observed = Decimal(raw)
                 self.step = "price_margin"
@@ -364,7 +434,7 @@ class Listings:
             return "Как часто пересчитывать цену?", [[v] for v in PERIODS] + back
         if self.step == "price_period" and value in PERIODS:
             try:
-                self.plan = await pricer.plan(self.offer, self.margin, observed=self.observed)
+                self.plan = await pricer.plan(self.offer, self.margin, scale=self.scale or 1, observed=self.observed)
             except (ApiError, ValueError) as exc:
                 self.engine.denied(exc)
                 return f"Расчёт недоступен\n\n{exc}", back
@@ -372,8 +442,17 @@ class Listings:
             self.period = PERIODS[value]
             title = self.store.listing(self.offer).splitlines()[0]
             text = (f"Автоцена · {title}\n\n{self.plan.summary()}\n\nЦелевая маржа {self.margin}% · {value}\n"
-                    f"Первая запись через {value}. Бот будет менять цену на площадке по актуальным котировкам.")
+                    f"Первая запись сразу после подтверждения. Затем — раз в {value}.")
             return text, [["Включить автоцену"]] + back
+        if self.step == "price_resume" and value == "Возобновить автоцену":
+            if self.resume_rule == (pricer.rule(self.offer), *pricer.global_rule()) and pricer.valid(self.plan):
+                pricer.disable(self.offer, inherit=True)
+            return self.price_menu()
+        if self.step == "price_scale_confirm" and value == "Подтвердить цену Starvell":
+            if pricer.origin(self.offer) == "global" and pricer.valid(self.plan):
+                pricer.confirm_scale(self.offer, self.plan.scale)
+                pricer.disable(self.offer, inherit=True)
+            return self.price_menu()
         if self.step == "price_confirm" and value == "Включить автоцену":
             pricer.configure(self.plan, self.margin, self.period)
         return self.price_menu()

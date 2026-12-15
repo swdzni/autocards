@@ -1,6 +1,8 @@
 """Opt-in repricing of individual bound listings, independent of order processing."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from decimal import Decimal, ROUND_CEILING
 import logging
 import time
@@ -110,6 +112,28 @@ class Repricer:
         self.store = engine.store
         self.db = self.store.db
         self.lock = asyncio.Lock()
+        self.wake = asyncio.Event()
+
+    def timing(self, key=None):
+        where = "offer=?" if key else "origin='global'"
+        checked, due, pending, skipped = self.db.execute(f"""
+            SELECT max(checked_at), min(CASE WHEN period>0 THEN due END),
+                   count(*) FILTER (WHERE period>0 AND due<=?),
+                   count(*) FILTER (WHERE status LIKE 'Пропуск%' OR (period=0 AND scale>0))
+            FROM price_rules WHERE {where}""", (time.time(), key) if key else (time.time(),)).fetchone()
+
+        def stamp(value):
+            return datetime.fromtimestamp(value, ZoneInfo("Europe/Moscow")).strftime("%d.%m %H:%M:%S МСК")
+
+        lines = ["Последняя проверка · " + (stamp(checked) if checked else "ещё не было")]
+        if pending:
+            lines.append("В очереди · " + str(pending) if not key else "В очереди на проверку")
+        elif due:
+            lines.append("Следующая · " + stamp(due))
+        if skipped and not key:
+            lines.append(f"Пропущено или на паузе · {skipped}")
+        return "\n".join(lines)
+
 
     def rule(self, key):
         return self.db.execute("SELECT margin,period,scale,due,status,version FROM price_rules WHERE offer=?",
@@ -118,13 +142,60 @@ class Repricer:
     def configure(self, plan, margin, period):
         if period not in PERIODS.values() or not self.valid(plan):
             raise ContractError("Настройки изменились. Обновите расчёт.")
-        self.db.execute("INSERT OR REPLACE INTO price_rules VALUES(?,?,?,?,?,?,?)",
-                        (plan.key, str(margin), period, plan.scale, time.time() + period, "Ожидает проверки", uuid4().hex))
+        self.db.execute("INSERT OR REPLACE INTO price_rules(offer,margin,period,scale,due,status,version) VALUES(?,?,?,?,?,?,?)",
+                        (plan.key, str(margin), period, plan.scale, time.time(), "Ожидает проверки", uuid4().hex))
+        if marketplace(plan.key) == "Starvell":
+            self.confirm_scale(plan.key, plan.scale)
+        self.wake.set()
         logging.info("Автоцена %s · маржа %s%% · интервал %s с", plan.key, margin, period)
 
-    def disable(self, key):
-        self.db.execute("DELETE FROM price_rules WHERE offer=?", (key,))
-        logging.info("Автоцена отключена · %s", key)
+    def origin(self, key):
+        row = self.db.execute("SELECT origin FROM price_rules WHERE offer=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def global_rule(self):
+        period = int(self.store.get("price_period", 0))
+        return self.store.get("price_margin", "30"), period
+
+    def set_global(self, margin, period):
+        if period not in (0, *PERIODS.values()) or not 0 <= Decimal(margin) < 100:
+            raise ContractError("Проверьте маржу и интервал")
+        with self.db:
+            self.db.execute("BEGIN")
+            self.store.put("price_margin", margin)
+            self.store.put("price_period", period)
+            self.db.execute("DELETE FROM price_rules WHERE origin='global' AND (period>0 OR scale=0)")
+            self.sync_global()
+        logging.info("Общая автоцена · маржа %s%% · интервал %s с", margin, period)
+
+    def sync_global(self):
+        margin, period = self.global_rule()
+        if not period:
+            return
+        keys = self.db.execute("""SELECT DISTINCT offer FROM supplier_items
+                                EXCEPT SELECT offer FROM price_rules""").fetchall()
+        for (key,) in keys:
+            scale = 1 if marketplace(key) == "GGsel" else int(self.store.get("price_scale/" + key, 0))
+            status = "Ожидает проверки" if scale else "Введите текущую цену продавца из кабинета Starvell"
+            self.db.execute("INSERT INTO price_rules(offer,margin,period,scale,due,status,version,origin) VALUES(?,?,?,?,?,?,?,'global')",
+                            (key, margin, period if scale else 0, scale, time.time(), status, uuid4().hex))
+        if keys:
+            self.wake.set()
+
+    def confirm_scale(self, key, scale):
+        if scale not in (1, 100):
+            raise ContractError("Проверьте единицы цены Starvell")
+        self.store.put("price_scale/" + key, scale)
+
+    def disable(self, key, inherit=False):
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute("DELETE FROM price_rules WHERE offer=?", (key,))
+            if self.global_rule()[1] and not inherit and self.engine.fulfillment.mappings(key):
+                self.db.execute("INSERT INTO price_rules(offer,margin,period,scale,due,status,version,origin) VALUES(?, '0', 0, 1, 0, 'Выключена вручную', ?, 'off')",
+                                (key, uuid4().hex))
+            self.sync_global()
+        logging.info("Автоцена %s · %s", key, "по общим настройкам" if inherit else "отключена")
 
     def valid(self, plan):
         return (not self.engine.stopped[marketplace(plan.key)].is_set()
@@ -196,18 +267,42 @@ class Repricer:
         else:
             gg = self.engine.ggsel
             product = key.split(":")[1]
+            currency = "RUB" if plan.price.currency == "₽" else plan.price.currency
             base, oid, updates = changes(plan, self.engine.fulfillment.mappings)
             # Apply increases first, so an interrupted two-step change cannot underprice siblings.
             if base and base > plan.price.base:
-                await gg.change_base(product, base)
+                await gg.change_base(product, base, currency)
                 if updates and Decimal(str((await gg.offer(key))["price"])) != base:
                     raise ContractError("GGsel не подтвердил новую базовую цену")
             if updates:
                 await gg.change_variants(product, oid, updates)
             if base and base < plan.price.base:
                 if updates:
-                    verify_modifiers(await gg.options(key), oid, updates)
-                await gg.change_base(product, base)
+                    staged = await self.snapshot(key)
+                    verify_modifiers(staged[1], oid, updates)
+                    if staged[0] != plan.price:
+                        raise ContractError("База GGsel изменилась во время настройки доплат")
+                try:
+                    await gg.change_base(product, base, currency)
+                except ApiError as exc:
+                    if exc.status != 422 or not updates:
+                        raise
+                    # A specific validation rejection leaves the first write in place.
+                    # Never compensate a timeout or overwrite intervening seller edits.
+                    try:
+                        if await self.snapshot(key) != staged:
+                            raise ContractError("Объявление изменилось, проверьте все цены")
+                        _, _, original = changes(replace(plan, target=plan.price.base),
+                                                 self.engine.fulfillment.mappings)
+                        await gg.change_variants(product, oid, original)
+                        restored, variants, _ = await self.snapshot(key)
+                        verify_modifiers(variants, oid, original)
+                        if restored != plan.price:
+                            raise ContractError("Базовая цена изменилась")
+                    except (ApiError, ContractError) as failure:
+                        self.engine.denied(failure)
+                        raise ContractError(f"{exc}. Проверьте доплаты вручную · {failure}") from failure
+                    raise ContractError(f"{exc}. Прежние доплаты восстановлены") from exc
         actual, options, _ = await self.snapshot(key, plan.scale)
         if actual.total != plan.target or actual.currency != plan.price.currency:
             raise ContractError("Площадка не подтвердила новую цену")
@@ -245,20 +340,32 @@ class Repricer:
                     logging.warning("Автоцена %s · %s", key, status)
                 if writing:
                     period = 0
-            saved = self.db.execute("""UPDATE price_rules SET status=?,period=?,due=?
-                                    WHERE offer=? AND version=?""", (status, period, time.time()+period, key, version))
+            if writing and period and self.origin(key) == "global":
+                # A global change can arrive while a two-request write is in flight.
+                if self.global_rule() != (margin, period):
+                    self.db.execute("DELETE FROM price_rules WHERE offer=? AND version=?", (key, version))
+                    self.sync_global()
+                    return
+            finished = time.time()
+            saved = self.db.execute("""UPDATE price_rules SET status=?,period=?,due=?,checked_at=?
+                                    WHERE offer=? AND version=?""", (status, period, finished + period, finished, key, version))
             if saved.rowcount and writing and not period:
                 await self.engine.isolated("Автоцена", self.engine.telegram.send(
                     f"Автоцена остановлена\n{self.store.listing(key)}\n{status}"))
 
     async def run(self):
         while True:
+            self.sync_global()
+            self.wake.clear()
             due = self.db.execute("SELECT offer FROM price_rules WHERE period>0 AND due<=? ORDER BY due",
                                   (time.time(),)).fetchall()
             for (key,) in due:
                 if self.engine.connections[marketplace(key)] == "подключён":
                     await self.engine.isolated("Автоцена", self.tick(key))
-            await asyncio.sleep(10)
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=10)
+            except TimeoutError:
+                pass
 
 
 def verify_modifiers(options, oid, updates):

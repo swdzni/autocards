@@ -130,7 +130,7 @@ async def run(check, check_suppliers=False, check_ggsel=False):
                 logging.info("Интервал опроса: %s с. Поставщики: %s",
                              interval, ", ".join(sorted(engine.fulfillment.providers)) or "нет подключённых")
                 if store.unresolved():
-                    logging.warning("Есть неподтверждённые операции. Откройте «Проверить отправки»")
+                    logging.warning("Есть неподтверждённые операции. Откройте «Заказы» → «Неподтверждённые операции»")
                 tasks = [asyncio.create_task(engine.run(interval)), asyncio.create_task(Admin(tg, engine).run()),
                          asyncio.create_task(monitor(engine)), asyncio.create_task(engine.pricer.run())]
                 try:

@@ -7,22 +7,23 @@ from zoneinfo import ZoneInfo
 
 from .supplier_menu import BRANDS, SupplierMenu
 from .listings import Listings
+from .order_menu import OrderMenu
 from .api import ApiError
 from .plugins.suppliers.base import SupplierError
 from .models import marketplace, offer_id, validate_template
 
 
-MENU = [["Заказы", "Объявления"], ["Плагины", "Площадки"], ["Настройки выдачи", "Автоответы"],
-        ["Журнал закупок", "Проверить отправки"]]
+MENU = [["Заказы", "Объявления"], ["Плагины", "Площадки"], ["Настройки выдачи", "Автоответы"]]
 LABELS = {"Заказы": "📦 Заказы", "Объявления": "🏷 Объявления", "Плагины": "🧩 Плагины",
-          "Площадки": "🏪 Площадки", "Настройки выдачи": "⚙ Выдача", "Автоответы": "💬 Автоответы",
-          "Журнал закупок": "Журнал закупок", "Проверить отправки": "Отправки",
-          "Меню": "⌂ Меню", "К объявлению": "‹ К объявлению", "Обновить расчёт": "↻ Обновить",
+          "Площадки": "🏪 Площадки", "Настройки выдачи": "⚙ Настройки", "Автоответы": "💬 Автоответы",
+          "Журнал закупок": "Журнал закупок", "Проверить отправки": "⚠ Неподтверждённые операции",
+          "Сверить цену Starvell": "Ввести цену Starvell", "Обновить данные автоцены": "↻ Обновить данные",
+          "Обновить данные позиции": "↻ Обновить данные", "Меню": "⌂ Меню", "К объявлению": "‹ К объявлению", "Обновить расчёт": "↻ Обновить",
           "Назад по списку": "‹ Назад", "Дальше по списку": "Далее ›", "Добавить объявление": "＋ Добавить объявление"}
 SCOPE_MENU = "Где отвечать"
 SCOPES = {"Команды в чате": "command_scope", "Ответы на отзывы": "review_scope"}
 MODES = {"Все объявления": "all", "Только привязанные": "bound"}
-REPLIES = [["Команды чата", "Отзывы"], [SCOPE_MENU, "Меню"]]
+REPLIES = [["Команды чата", "Отзывы"], ["После выдачи"], [SCOPE_MENU, "Меню"]]
 EDIT = [["Изменить текст"], ["Автоответы", "Меню"]]
 
 
@@ -32,6 +33,7 @@ class Admin:
         self.engine = engine
         self.store = engine.store
         self.listings = Listings(engine)
+        self.history = OrderMenu(engine)
         self.navigation = {}
         self.screen_id = None
         self.step = None
@@ -62,23 +64,14 @@ class Admin:
         if detailed:
             lines.append("\nПосле изменения .env перезапустите бота.")
             buttons = [[f"Объявления {name}", f"Заказы {name}"] for name in self.engine.connections]
-            return "\n".join(lines), buttons + [["Обновить статус", "Меню"]]
+            return "\n".join(lines), buttons + [["Меню"]]
         if self.engine.rate:
             lines.append("\n" + self.engine.rate_label)
         return "\n".join(lines), MENU
 
     def orders(self, name=None):
-        orders = sorted((o for o in self.engine.active.values() if not name or o.platform == name),
-                        key=lambda o: o.created, reverse=True)
-        if not orders and not self.engine.last_poll and not name:
-            return self.platforms(True)
-        lines = [f"Активных заказов: {len(orders)}"]
-        if name:
-            lines.insert(0, f"{name} — {self.engine.connections[name]}")
-        for order in orders[:20]:
-            lines.append(f"\n{order.platform}  ·  #{order.short}  ·  {order.values()['proceeds']}\n"
-                         f"{order.product[:90]}  ×  {order.quantity or '—'}")
-        return "\n".join(lines), MENU
+        self.step = "orders"
+        return self.history.open(name, "Выданные" if name else "Все")
 
     def plugin_list(self):
         providers = self.suppliers.flow.providers if self.suppliers else {}
@@ -89,7 +82,7 @@ class Admin:
                 label = brand if name in providers else brand + " · не подключён"
                 self.plugin_choices[label] = ("provider", name)
                 buttons.append([label])
-        modules = set(self.engine.plugins) | {name for _, name in self.store.bindings()}
+        modules = set(self.engine.plugins)
         for name in sorted(modules):
             label = f"Модуль {name}"
             if name not in self.engine.plugins:
@@ -124,7 +117,7 @@ class Admin:
     def commands_menu(self):
         self.step = "commands"
         return "Команды чата\n\nВыберите команду, чтобы посмотреть её ответ.", [
-            [cmd] for cmd in self.store.commands()] + [["Добавить команду"], ["Автоответы", "Меню"]]
+            [cmd] for cmd in self.store.commands()] + [["Добавить команду"], ["После выдачи"], ["Автоответы", "Меню"]]
 
     def scopes(self):
         self.step = "scopes"
@@ -146,10 +139,41 @@ class Admin:
         if (chat.get("type") != "private" or chat.get("id") != self.telegram.owner
                 or msg.get("from", {}).get("id") != self.telegram.owner or not msg.get("text")):
             return None
-        return msg["text"].strip()
+        return msg["text"] if update.get("_inline") else msg["text"].strip()
 
     async def receive(self, update):
         value = self.owner_text(update)
+        if value in ("Настройки", "⚙ Настройки"):
+            return self.handle({"message": {**update["message"], "text": "Настройки выдачи"}})
+        if value in ("Общая автоцена", "Настройки объявлений", "Обновить данные автоцены"):
+            self.step = None
+            self.suppliers.step = None
+            return self.suppliers.global_menu()
+        if value == "После выдачи":
+            self.step = "instruction_preview"
+            return self.suppliers.instruction_view()
+        if self.step == "instruction_preview" and value == "Изменить сообщение":
+            self.step = "instruction_edit"
+            return "Введите сообщение после последнего кода.", [["После выдачи", "Автоответы"]]
+        if self.step == "instruction_edit" and value and value not in ("Меню", "Автоответы", "/start", "/menu", "/cancel"):
+            validate_template(value, 1600)
+            self.store.put("instruction", value)
+            self.step = "instruction_preview"
+            text, buttons = self.suppliers.instruction_view()
+            return "Сохранено\n\n" + text, buttons
+        if self.step == "orders":
+            result = self.history.handle(value)
+            if result:
+                oid = self.history.actions.get(value)
+                if oid and self.suppliers:
+                    self.suppliers.recheck_buttons()
+                    for label, (order_id, _) in self.suppliers.rechecks.items():
+                        if order_id == oid:
+                            result[1].insert(0, [label])
+                            self.suppliers.step = "recheck"
+                return result
+            if value in ("Проверить отправки", "Повторить запросы выбора", "Журнал закупок"):
+                self.step = None
         if value in ("Площадки", "Обновить статус", "Заказы"):
             return self.handle(update)
         if value in ("Объявления GGsel", "Объявления Starvell", "Заказы GGsel", "Заказы Starvell"):
@@ -187,12 +211,12 @@ class Admin:
             return await self.suppliers.browse(value)
         if value == "Обновить данные" and self.suppliers and self.suppliers.step == "confirm_sku":
             return await self.suppliers.item_preview()
-        if (value and self.step is None and self.suppliers and self.suppliers.step == "recheck"
+        if (value and self.step in (None, "orders") and self.suppliers and self.suppliers.step == "recheck"
                 and value in self.suppliers.rechecks):
             oid, reference = self.suppliers.rechecks.pop(value)
             self.suppliers.step = None
             result = await self.suppliers.flow.reopen_approute(oid, reference)
-            return result, [["Журнал закупок"], ["Настройки выдачи", "Меню"]]
+            return result, [["Заказы", "Меню"]]
         result = self.handle(update)
         if (value in ("DPGame", "AppRoute") and self.step == "plugin_card"
                 and self.plugin == ("provider", value.lower())):
@@ -226,7 +250,7 @@ class Admin:
                 return self.plugin_list()
             if value == "Автоответы":
                 if not self.engine.api:
-                    return "Автоответы GGsel", [["Команды чата"], [SCOPE_MENU, "Меню"]]
+                    return "Автоответы GGsel", [["Команды чата"], ["После выдачи"], [SCOPE_MENU, "Меню"]]
                 return "Команды чата действуют на подключённых площадках. Ответы на отзывы — только на Starvell.", REPLIES
         if value == SCOPE_MENU and self.step != "edit_reply":
             if self.suppliers:
@@ -321,8 +345,8 @@ class Admin:
             return "Сохранено\n\n" + text, buttons
         if value == "Проверить отправки":
             pending = self.store.unresolved()
-            return ("Сверьте с историей сервиса:\n" + "\n".join(pending) if pending else
-                    "Все зарегистрированные отправки подтверждены."), MENU
+            return ("У этих операций нет подтверждения. Сверьте результат в чате или кабинете до повтора.\n" + "\n".join(pending) if pending else
+                    "Все зарегистрированные отправки подтверждены."), [["Заказы", "Меню"]]
         return "Выберите действие.", MENU
 
     async def present(self, result, mid=None):
@@ -337,6 +361,12 @@ class Admin:
                 token = f"nav:{nonce}:{len(actions)}"
                 actions[token] = value
                 label = LABELS.get(value, value)
+                if self.step == "plugin_list":
+                    label = ("🟡 " if value.endswith(" · не подключён") else "🟢 " if value != "Меню" else "") + label
+                if value == "Общая автоцена":
+                    label = "Автоцена"
+                if value in ("Объявления Starvell", "Объявления GGsel") and self.step == "listings":
+                    label = value.split()[1]
                 if self.step == "listings" and self.listings.step == "card" and value in BRANDS.values():
                     if self.engine.fulfillment and value.lower() in self.engine.fulfillment.mappings(self.listings.offer):
                         label = "✓ " + value
@@ -360,13 +390,16 @@ class Admin:
         if not action or mid != self.screen_id:
             await self.telegram.acknowledge(query["id"], "Этот экран устарел. Откройте /menu")
             return
-        self.navigation.clear()
         await self.telegram.acknowledge(query["id"], "")
+        self.navigation.clear()
         msg = {"chat": query["message"]["chat"], "from": query["from"], "text": action}
         try:
-            result = await self.receive({"message": msg})
-        except (ValueError, SupplierError) as exc:
+            result = await self.receive({"message": msg, "_inline": True})
+        except (ApiError, ValueError, SupplierError) as exc:
             result = (str(exc), [["Меню"]])
+        except Exception:
+            logging.exception("Не удалось открыть раздел Telegram")
+            result = ("Не удалось открыть раздел. Попробуйте ещё раз.", [["Меню"]])
         if result:
             await self.present(result, mid)
 
