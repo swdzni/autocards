@@ -79,6 +79,9 @@ class Supplier(ABC):
             identifier(part, "SKU")
         return parts
 
+    def http_error(self, status, data):
+        return SupplierError(f"{self.name}: HTTP {status}")
+
     async def request(self, method, path, *, params=None, body=None, ref=None):
         headers = {"X-API-Key": self.key}
         if ref:
@@ -87,7 +90,11 @@ class Supplier(ABC):
             async with self.session.request(method, self.base + path, params=params, json=body,
                                             headers=headers, allow_redirects=False) as response:
                 if not 200 <= response.status < 300:
-                    raise SupplierError(f"{self.name}: HTTP {response.status}")
+                    try:
+                        data = await response.json(content_type=None)
+                    except (ValueError, RecursionError):
+                        data = None
+                    raise self.http_error(response.status, data if isinstance(data, dict) else {})
                 result = json.loads(await response.read(), parse_float=Decimal)
         except (aiohttp.ClientError, TimeoutError, ValueError):
             raise SupplierError(f"{self.name}: ошибка связи или формата ответа") from None

@@ -1,6 +1,7 @@
 import asyncio
 from decimal import Decimal
 import logging
+import re
 import time
 
 from .plugins.suppliers.base import CatalogEntry, SupplierError, Unavailable, matches
@@ -21,6 +22,7 @@ class SupplierMenu:
         self.entries = []
         self.filtered = []
         self.options = {}
+        self.rechecks = {}
         self.page = 0
         self.offer = None
         self.selected = None
@@ -32,8 +34,7 @@ class SupplierMenu:
 
     def save(self, sku, label=""):
         self.flow.providers[self.provider].validate(sku)
-        self.flow.db.execute("INSERT OR REPLACE INTO supplier_items(offer,provider,sku,label) VALUES(?,?,?,?)",
-                             (self.offer, self.provider, sku, label))
+        self.flow.store.bind_suppliers(self.offer, [(self.provider, sku, label)], replace=True)
         self.step = None
 
     def page_view(self):
@@ -60,7 +61,7 @@ class SupplierMenu:
     @classmethod
     async def purchase_terms(cls, provider, sku):
         reads = [provider.quote(sku, 1)]
-        if provider.name == "dpgame":
+        if provider.name in ("dpgame", "approute"):
             reads.append(provider.balance())
         price, *balances = await asyncio.gather(*reads, return_exceptions=True)
         lines = []
@@ -73,21 +74,21 @@ class SupplierMenu:
         if balances:
             balance = balances[0]
             if isinstance(balance, Decimal):
-                lines.append("Баланс DPGame: " + cls.usd(balance))
+                lines.append(f"Баланс {BRANDS[provider.name]}: " + cls.usd(balance))
                 if isinstance(price, Decimal):
                     if balance >= price:
                         lines.append("После покупки 1 кода останется: " + cls.usd(balance - price))
                     else:
                         lines.append("Для покупки 1 кода не хватает: " + cls.usd(price - balance))
             else:
-                lines.append("Баланс DPGame: не удалось получить.")
+                lines.append(f"Баланс {BRANDS[provider.name]}: не удалось получить.")
         return lines
 
     async def item_preview(self):
         provider = self.flow.providers[self.provider]
         lines = [BRANDS[self.provider] + " · " + (self.selected.name or "Товар для привязки"),
                  f"Номер товара в каталоге: {self.selected.sku}",
-                 f"https://starvell.com/offers/{self.offer}", ""]
+                 self.flow.store.listing(self.offer), ""]
         lines.extend(await self.purchase_terms(provider, self.selected.sku))
         lines.append("\nПривязка бесплатна. Закупка выполняется при обработке заказа.")
         return "\n".join(lines), [["Подтвердить привязку"], ["Обновить данные", "Новый поиск"], ["Меню"]]
@@ -134,7 +135,28 @@ class SupplierMenu:
             self.step = None
             mode = "автоматический" if store.get("supplier_mode") == "auto" else "с подтверждением"
             default = store.get("default_supplier")
-            return f"Настройки выдачи\n\nРежим — {mode}\nОсновной поставщик — {BRANDS.get(default, default or 'не выбран')}", BUTTONS
+            primary = "Самый дешёвый" if default == "cheapest" else BRANDS.get(default, default or "не выбран")
+            text = f"Настройки выдачи\n\nРежим · {mode}\nПоставщик · {primary}\n{self.flow.engine.rate_label}"
+            return text, BUTTONS[:-1] + [["Курс и вывод"]] + BUTTONS[-1:]
+        if self.step == "withdrawal":
+            if value in ("Авто · GGsel", "Сбросить курс"):
+                store.put("manual_conversion", "auto")
+            elif value in ("Карта · 2%", "Без комиссии вывода"):
+                store.put("card_fee", int(value == "Карта · 2%"))
+            else:
+                value = value.replace(",", ".")
+                if not re.fullmatch(r"[0-9]{1,6}(?:[.][0-9]{1,6})?", value) or Decimal(value) <= 0:
+                    raise ValueError("Введите положительный курс в рублях за доллар")
+                store.put("manual_conversion", Decimal(value))
+            self.step = None
+            return self.handle("Курс и вывод")
+        if value in ("Курс и вывод", "Курс вывода GGsel"):
+            self.step = "withdrawal"
+            engine = self.flow.engine
+            fee = "карта 2%" if engine.card_factor > 1 else "без комиссии"
+            return (f"Курс и вывод\n\n{engine.rate_label}\nВывод GGsel · {fee}\n\n"
+                    "Авто · по ценам товара в ₽ и $ раз в час. Для ручного курса отправьте рубли за $1.",
+                    [["Авто · GGsel"], ["Карта · 2%", "Без комиссии вывода"], ["Настройки выдачи", "Меню"]])
         if self.step == "confirm_sku":
             if value == "Новый поиск":
                 self.step = "search"
@@ -156,12 +178,12 @@ class SupplierMenu:
                 self.step = "confirm_sku"
                 return "Проверьте выбранный товар.", [["Подтвердить привязку"], ["Меню"]]
             else:
-                self.flow.db.execute("DELETE FROM supplier_items WHERE offer=? AND provider=?", (offer_id(value), self.provider))
+                store.unbind_supplier(offer_id(value), self.provider)
             self.step = None
             return "Привязки сохранены.", BUTTONS
         if self.step == "default":
-            name = value.lower()
-            if name not in providers:
+            name = "cheapest" if value == "Самый дешёвый" else value.lower()
+            if name != "cheapest" and name not in providers:
                 raise ValueError("Выберите подключённого поставщика")
             store.put("default_supplier", name)
             self.step = None
@@ -174,7 +196,7 @@ class SupplierMenu:
         if self.step == "mode":
             if value not in ("По подтверждению", "Авто у основного"):
                 raise ValueError("Выберите режим выдачи")
-            if value == "Авто у основного" and store.get("default_supplier") not in providers:
+            if value == "Авто у основного" and (not providers or store.get("default_supplier") not in {*providers, "cheapest"}):
                 raise ValueError("Сначала выберите подключённого основного поставщика")
             store.put("auto_since", time.time())
             store.put("supplier_mode", "auto" if value == "Авто у основного" else "manual")
@@ -184,10 +206,12 @@ class SupplierMenu:
             if not providers:
                 return "Сначала подключите один из API в разделе «Плагины».", BUTTONS
             self.step = "default"
-            return "Выберите основной сервис для выдачи.", [[BRANDS.get(n,n)] for n in sorted(providers)] + [["Меню"]]
+            return ("Основной поставщик\n\n«Самый дешёвый» сравнивает доступные предложения за весь заказ.",
+                    [["Самый дешёвый"]] + [[BRANDS.get(n,n)] for n in sorted(providers)] + [["Настройки выдачи", "Меню"]])
         if value == "Режим выдачи":
             self.step = "mode"
-            return "Авто разрешает покупку у основного поставщика для новых заказов.", [["По подтверждению", "Авто у основного"], ["Меню"]]
+            return ("Режим выдачи\n\nАвто разрешает списание без подтверждения по выбранному правилу для новых заказов.",
+                    [["По подтверждению"], ["Авто у основного"], ["Настройки выдачи", "Меню"]])
         if value == "Инструкция покупателю":
             self.step = "instruction"
             return "Введите текст после кодов. Сейчас:\n" + store.get("instruction", INSTRUCTION), [["Меню"]]
@@ -197,11 +221,23 @@ class SupplierMenu:
         if value == "Журнал закупок":
             rows = self.flow.db.execute("""SELECT oid,stage,provider,remote,reason FROM purchases ORDER BY id DESC LIMIT 20""")
             lines = [" · ".join(filter(None, (oid, CARD_STATUS.get(stage, "Ожидает выбора поставщика"),
-                                               provider, remote, reason))) for oid, stage, provider, remote, reason in rows]
+                                               provider, remote, reason)))[:175] for oid, stage, provider, remote, reason in rows]
             waiting = self.flow.db.execute("SELECT COUNT(*) FROM purchases WHERE stage='offers'").fetchone()[0]
             text = "\n".join(lines) or "Закупок пока нет."
+            buttons = []
+            self.rechecks = {
+                f"Сверить и вернуть к выбору · {oid}": (oid, reference)
+                for oid, reference in self.flow.db.execute("""SELECT oid,reference FROM purchases
+                    WHERE provider='approute' AND stage='hold' AND reference=rejected_reference
+                      AND sent=0 AND delivery IS NULL AND remote IS NULL ORDER BY id DESC LIMIT 20""")
+            }
+            if self.rechecks:
+                self.step = "recheck"
+                text += ("\n\nПосле отказа AppRoute можно проверить историю и вернуть ручной выбор. "
+                         "Если уже выдали товар вручную, не покупайте его повторно.")
+                buttons.extend([[label] for label in self.rechecks])
             if waiting:
                 text += f"\n\nЖдут выбора: {waiting}. Можно повторно прислать кнопки с ценами для этих заказов."
-                return text, [["Повторить запросы выбора"], ["Настройки выдачи", "Меню"]]
-            return text, BUTTONS
+                buttons.append(["Повторить запросы выбора"])
+            return text, buttons + [["Настройки выдачи", "Меню"]] if buttons else BUTTONS
         return None

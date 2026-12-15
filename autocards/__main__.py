@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 import fcntl
 import logging
 import os
@@ -13,12 +14,14 @@ from dotenv import load_dotenv
 from .admin import Admin
 from .api import ApiError, Starvell, Telegram
 from .engine import Engine
+from .ggsel import GGsel
 from .models import ContractError
 from .fulfillment import Fulfillment
 from .plugins.suppliers import configured
 from .plugins.suppliers.base import SupplierError
 from .plugins import discover
 from .store import Store
+from .rates import monitor
 
 
 @contextmanager
@@ -32,7 +35,20 @@ def single_instance(path):
         yield
 
 
-async def run(check, check_suppliers=False):
+def read_rate(name):
+    value = os.getenv(name, "").strip().replace(",", ".")
+    if not value:
+        return None
+    try:
+        rate = Decimal(value)
+        if rate.is_finite() and rate > 0:
+            return rate
+    except InvalidOperation:
+        pass
+    raise ValueError(f"Укажите положительный курс {name} или оставьте поле пустым")
+
+
+async def run(check, check_suppliers=False, check_ggsel=False):
     load_dotenv(Path(".env"))
     if check_suppliers:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), cookie_jar=aiohttp.DummyCookieJar()) as session:
@@ -49,16 +65,30 @@ async def run(check, check_suppliers=False):
             if failed:
                 raise ValueError(", ".join(failed))
         return
-    keys = ("STARVELL_SESSION", "TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_ID")
-    missing = [k for k in keys if not os.getenv(k)]
-    if missing:
-        raise ValueError("Заполните в .env: " + ", ".join(missing))
-    cookie, token, owner = (os.environ[k].strip() for k in keys)
-    cookie = cookie.removeprefix("session=")
-    if not re.fullmatch(r"[!-~]+", cookie) or any(c in cookie for c in ';"\\,'):
-        raise ValueError("STARVELL_SESSION должен содержать только значение cookie session")
+    seller = os.getenv("GGSEL_SELLER_ID", "").strip()
+    key = os.getenv("GGSEL_API_KEY", "").strip()
+    if check_ggsel and not (seller and key):
+        raise ValueError("Для GGsel заполните GGSEL_SELLER_ID и GGSEL_API_KEY")
+    if check_ggsel:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40), cookie_jar=aiohttp.DummyCookieJar()) as session:
+            invoice = await GGsel(session, seller, key).check()
+            logging.info("GGsel v1 и v2 доступны. %s", "Заказ и товар проверены." if invoice else "Продаж пока нет.")
+        return
+    cookie = os.getenv("STARVELL_SESSION", "").strip().removeprefix("session=")
+    invalid = {}
+    if bool(seller) != bool(key):
+        invalid["GGsel"] = "заполните GGSEL_SELLER_ID и GGSEL_API_KEY в .env"
+    elif seller and not re.fullmatch(r"[1-9][0-9]{0,18}", seller):
+        invalid["GGsel"] = "укажите числовой GGSEL_SELLER_ID в .env"
+    if cookie and (not re.fullmatch(r"[!-~]+", cookie) or any(c in cookie for c in ';"\\, ')):
+        invalid["Starvell"] = "STARVELL_SESSION должен содержать только значение cookie session"
+    if not (cookie or key or seller):
+        raise ValueError("Заполните STARVELL_SESSION для Starvell или GGSEL_SELLER_ID и GGSEL_API_KEY для GGsel")
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    owner = os.getenv("TELEGRAM_OWNER_ID", "").strip()
     if not re.fullmatch(r"\d+:[\w-]+", token) or not re.fullmatch(r"[1-9][0-9]*", owner):
-        raise ValueError("Проверьте TELEGRAM_BOT_TOKEN и числовой TELEGRAM_OWNER_ID")
+        raise ValueError("Проверьте TELEGRAM_BOT_TOKEN и TELEGRAM_OWNER_ID")
+    usd_rub = read_rate("USD_RUB")
     try:
         interval = int(os.getenv("POLL_SECONDS", "12"))
         if interval < 1:
@@ -67,37 +97,61 @@ async def run(check, check_suppliers=False):
         raise ValueError("POLL_SECONDS должен быть целым положительным числом") from None
     os.umask(0o077)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40), cookie_jar=aiohttp.DummyCookieJar()) as session:
-        api = Starvell(session, cookie)
+        api = Starvell(session, cookie) if cookie and "Starvell" not in invalid else None
+        ggsel = GGsel(session, seller, key) if key and "GGsel" not in invalid else None
         tg = Telegram(session, token, int(owner))
         if check:
-            has_order = await api.check()
-            await tg.http.call("getMe")
-            logging.info("Доступ к Starvell и Telegram подтверждён. %s",
-                         "Карточка заказа и чат проверены." if has_order else "Активных заказов для проверки чата нет.")
+            failed = []
+            for name, service in (("Starvell", api), ("GGsel", ggsel), ("Telegram", tg)):
+                if name in invalid:
+                    failed.append(f"{name}: {invalid[name]}")
+                elif not service:
+                    logging.info("%s: не настроен", name)
+                else:
+                    try:
+                        if service is tg:
+                            await tg.http.call("getMe")
+                        else:
+                            await service.check()
+                        logging.info("%s: доступ подтверждён", name)
+                    except (ApiError, ContractError) as exc:
+                        failed.append(str(exc))
+            if failed:
+                raise ValueError(" · ".join(failed))
             return
         path = Path(os.getenv("STATE_FILE", "data/autocards.sqlite3"))
         with single_instance(path):
             store = Store(path)
             try:
-                engine = Engine(api, tg, store, discover())
+                engine = Engine(api, tg, store, discover(), ggsel, usd_rub)
+                for name, reason in invalid.items():
+                    engine.connections[name] = "не настроен · " + reason
                 engine.fulfillment = Fulfillment(engine, configured(session))
-                logging.info("Запуск опроса Starvell и Telegram. Интервал Starvell: %s с. Поставщики: %s",
+                logging.info("Интервал опроса: %s с. Поставщики: %s",
                              interval, ", ".join(sorted(engine.fulfillment.providers)) or "нет подключённых")
                 if store.unresolved():
                     logging.warning("Есть неподтверждённые операции. Откройте «Проверить отправки»")
-                await asyncio.gather(engine.run(interval), Admin(tg, engine).run())
+                tasks = [asyncio.create_task(engine.run(interval)), asyncio.create_task(Admin(tg, engine).run()),
+                         asyncio.create_task(monitor(engine)), asyncio.create_task(engine.pricer.run())]
+                try:
+                    await asyncio.gather(*tasks)
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 store.db.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Бот продавца Starvell")
+    parser = argparse.ArgumentParser(description="Бот продавца Starvell и GGsel")
     parser.add_argument("--check", action="store_true", help="проверить авторизацию без отправки сообщений")
     parser.add_argument("--check-suppliers", action="store_true", help="проверить настроенные API поставщиков без покупки")
+    parser.add_argument("--check-ggsel", action="store_true", help="проверить GGsel v1 и v2 без отправок и покупок")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        asyncio.run(run(args.check, args.check_suppliers))
+        asyncio.run(run(args.check, args.check_suppliers, args.check_ggsel))
     except KeyboardInterrupt:
         logging.info("Бот остановлен")
     except (ValueError, ApiError, ContractError, OSError) as exc:

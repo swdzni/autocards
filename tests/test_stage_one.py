@@ -70,6 +70,9 @@ class StageOne(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.path)
         self.addCleanup(self.store.db.close)
         self.store.put("start", BASE.timestamp() - 10)
+        # These fixtures cover the optional all-listings command/review mode.
+        self.store.put("command_scope", "all")
+        self.store.put("review_scope", "all")
         self.engine = Engine(self.api, self.tg, self.store, self.plugins)
         await self.engine.identify()
         self.addAsyncCleanup(self.stop_workers, self.engine)

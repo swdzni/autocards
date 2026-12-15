@@ -1,5 +1,12 @@
+from decimal import Decimal, InvalidOperation
+import re
+
 from ...models import identifier
 from .base import CatalogEntry, matches, FailedOrder, Receipt, Supplier, SupplierError, Unavailable, codes, total
+
+
+class AppRouteRejected(SupplierError):
+    """AppRoute explicitly rejected creation, subject to an order history check."""
 
 
 class AppRoute(Supplier):
@@ -7,14 +14,66 @@ class AppRoute(Supplier):
     parts = 2
     example = "service_id/denominationId"
 
+    def http_error(self, status, data):
+        reasons = {
+            3: "ошибка параметров", 4: "проверьте API-ключ", 5: "нет прав доступа",
+            6: "не найдено", 7: "конфликт операции", 8: "слишком много запросов",
+            9: "недостаточно товара в наличии", 10: "недостаточно средств на балансе",
+            11: "ошибка внешнего сервиса", 12: "внутренняя ошибка",
+            13: "превышен лимит суммы покупок API-ключа",
+        }
+        code = data.get("statusCode")
+        if type(code) is not int:
+            code = None
+        parts = [f"AppRoute HTTP {status}"]
+        if code in reasons:
+            parts.extend([f"statusCode {code}", reasons[code]])
+        # Free-form error messages may contain private data or request values.
+        if code == 3 and isinstance(data.get("errors"), list):
+            for error in data["errors"][:3]:
+                field = error.get("field") if isinstance(error, dict) else None
+                if isinstance(field, str) and re.fullmatch(r"[a-zA-Z0-9._\[\]-]{1,80}", field):
+                    parts.append(f"поле {field}")
+        trace = data.get("traceId")
+        if isinstance(trace, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", trace):
+            parts.append("traceId " + trace)
+        error_type = AppRouteRejected if status == 422 and code in (3, 9, 10) else SupplierError
+        return error_type(" · ".join(parts))
+
     async def data(self, method, path, **kwargs):
         result = await self.request(method, ("" if self.base.endswith("/api/v1") else "/api/v1") + path, **kwargs)
-        if result.get("statusCode") not in (0, 1, 2):
-            raise SupplierError("AppRoute отклонил запрос")
+        success = (0,) if method == "GET" else (0, 1, 2)
+        if type(result.get("statusCode")) is not int or result["statusCode"] not in success:
+            raise self.http_error(200, result)
+        if not isinstance(result.get("data"), dict):
+            raise SupplierError("AppRoute не вернул данные")
         return result["data"]
 
     async def check(self):
         await self.data("GET", "/services", params={"limit": 1})
+        await self.balance()
+
+    async def balance(self):
+        accounts = (await self.data("GET", "/accounts")).get("items")
+        if not isinstance(accounts, list):
+            raise SupplierError("AppRoute не вернул список счетов")
+        usd = [item for item in accounts if isinstance(item, dict) and item.get("currency") == "USD"]
+        if len(usd) == 1:
+            try:
+                available = Decimal(str(usd[0].get("available")))
+                if available.is_finite():
+                    return available
+            except InvalidOperation:
+                pass
+        raise SupplierError("AppRoute не вернул доступный баланс USD")
+
+    async def no_order(self, reference):
+        # Never pass unhide here: that marks a voucher as received.
+        data = await self.data("GET", "/orders", params={"referenceId": identifier(reference)})
+        page = data.get("page") if isinstance(data, dict) else None
+        return (isinstance(page, dict) and page.get("items") == []
+                and not page.get("hasNext") and not data.get("hasNext")
+                and not page.get("totalCount") and not data.get("totalCount"))
 
     async def search(self, query):
         services = (await self.data("GET", "/services"))["items"]
@@ -70,8 +129,7 @@ class AppRoute(Supplier):
             pin = voucher["pin"]
             if not isinstance(pin, str) or not pin.strip():
                 raise FailedOrder("AppRoute вернул пустой PIN")
-            serial = voucher.get("serialNumber")
-            values.append(f"{pin} (S/N {serial})" if serial else pin)
+            values.append(pin.strip())
         return Receipt(remote, codes(values, quantity))
 
     async def purchase(self, sku, quantity, reference):

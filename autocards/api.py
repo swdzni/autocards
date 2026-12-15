@@ -1,5 +1,7 @@
 import asyncio
+from html import escape
 import json
+from decimal import Decimal, InvalidOperation
 import logging
 import time
 
@@ -10,10 +12,23 @@ from .models import ContractError, identifier, instant, Order
 
 class ApiError(RuntimeError):
     def __init__(self, service, method, status=None, reason=None):
+        self.service = service
+        self.method = method
+        self.denied = status in (401, 403)
         hint = {401: "проверьте учётные данные", 403: "проверьте права доступа",
                 429: "превышен лимит запросов"}.get(status, "проверьте соединение и доступность API")
         super().__init__(f"{service} {method}: {status or 'ошибка связи/ответа'} — {reason or hint}")
         self.status = status
+
+
+def missing_session(result):
+    if not isinstance(result, dict):
+        return False
+    return any(isinstance(item, dict) and item.get("code") == "SESSION_NOT_FOUND"
+               for item in (result, result.get("data"), result.get("error")))
+
+
+SESSION_HINT = "SESSION_NOT_FOUND — обновите STARVELL_SESSION в .env и перезапустите бота"
 
 
 class Http:
@@ -46,17 +61,20 @@ class Http:
                         except (ValueError, aiohttp.ContentTypeError):
                             pass
                     reason = None
-                    if self.name == "Starvell" and response.status == 403 and response.content_type == "application/json":
+                    if self.name == "Starvell" and response.status in (401, 403):
                         try:
-                            error = await response.json()
+                            error = await response.json(content_type=None)
                         except ValueError:
                             error = None
-                        data = error.get("data") if isinstance(error, dict) else None
-                        if isinstance(data, dict) and data.get("code") == "SESSION_NOT_FOUND":
-                            reason = "SESSION_NOT_FOUND — обновите cookie session и перезапустите бота"
+                        if missing_session(error):
+                            reason = SESSION_HINT
+                        else:
+                            reason = "проверьте STARVELL_SESSION и доступ к Starvell"
                     raise ApiError(self.name, endpoint, response.status, reason)
                 body = await response.read()
                 result = json.loads(body) if body else None
+                if self.name == "Starvell" and missing_session(result):
+                    raise ApiError(self.name, endpoint, 403, SESSION_HINT)
                 if isinstance(result, dict) and (result.get("ok") is False or result.get("success") is False):
                     raise ApiError(self.name, endpoint)
                 return result
@@ -143,6 +161,22 @@ class Starvell:
             result.extend(page)
         return result
 
+    async def listing_price(self, key):
+        data = await self.http.call(f"/offers/{identifier(key)}")
+        offer = data.get("offer", data)
+        if str(offer.get("publicId")) != key:
+            raise ContractError("Не совпадает объявление Starvell")
+        try:
+            price = Decimal(str(offer.get("price")))
+            if price.is_finite() and price > 0:
+                return price
+        except InvalidOperation:
+            pass
+        raise ContractError("Starvell не вернул цену продавца")
+
+    async def change_price(self, key, value):
+        await self.paced(f"/offers/{identifier(key)}/partial-update", {"price": format(value, "f")})
+
     async def order(self, oid):
         result = await self.http.call("/orders/" + identifier(oid))
         if not isinstance(result, dict):
@@ -201,6 +235,18 @@ class Telegram:
         data = await self.http.call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]})
         return data["result"]
 
+    async def screen(self, text, buttons, message_id=None):
+        text = text.encode("utf-16-le")[:8100].decode("utf-16-le", errors="ignore")
+        header, sep, body = text.partition("\n")
+        payload = {"chat_id": self.owner, "parse_mode": "HTML",
+                   "text": f"<b>{escape(header)}</b>{sep}{escape(body)}",
+                   "link_preview_options": {"is_disabled": True}, "reply_markup": {"inline_keyboard": buttons}}
+        if message_id:
+            await self.http.call("editMessageText", {**payload, "message_id": message_id})
+            return message_id
+        result = await self.http.call("sendMessage", payload)
+        return result["result"]["message_id"]
+
     async def offer(self, text, buttons):
         payload = {"chat_id": self.owner, "text": text}
         if buttons:
@@ -208,9 +254,9 @@ class Telegram:
         result = await self.http.call("sendMessage", payload)
         return result["result"]["message_id"]
 
-    async def edit_card(self, message_id, text):
+    async def edit_card(self, message_id, text, buttons=None):
         await self.http.call("editMessageText", {"chat_id": self.owner, "message_id": message_id,
-                             "text": text, "reply_markup": {"inline_keyboard": []}})
+                             "text": text, "reply_markup": {"inline_keyboard": buttons or []}})
 
     async def acknowledge(self, query_id, text):
         await self.http.call("answerCallbackQuery", {"callback_query_id": query_id, "text": text})

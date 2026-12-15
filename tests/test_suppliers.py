@@ -51,6 +51,9 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.reads = []
         self.simulate_timeout = False
         self.pending_dp = False
+        self.available = "25.10"
+        self.rejection = None
+        self.by_reference = []
         self.boot()
         for name, sku in self.skus.items():
             self.store.db.execute("INSERT INTO supplier_items(offer,provider,sku) VALUES('lot1',?,?)", (name, sku))
@@ -82,6 +85,8 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         elif path == "/giftcards":
             data = {"ok": True, "items": [{"category_id": "steam", "name": "Roblox Global"}],
                     "meta": {"has_more": False}}
+        elif path == "/api/v1/accounts":
+            data = {"statusCode": 0, "data": {"items": [{"currency": "USD", "balance": 500, "available": self.available}]}}
         elif path == "/api/v1/services":
             data = {"statusCode": 0, "data": {"items": [{"type": "voucher", "id": "steam", "name": "Roblox Global"}]}}
         elif path == "/api/profile/me":
@@ -109,12 +114,17 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
             data = {"statusCode": 0, "data": {"id": "steam", "type": "voucher", "items": [item | {"name": "50 Robux"},
                         {"id": "large", "name": "500 Robux"}]}}
         elif path == "/api/v1/orders" and request.method == "POST":
+            if self.rejection is not None:
+                return web.json_response(self.rejection, status=422)
             return web.json_response({"statusCode": 1, "data": {"orderId": "ar-5", "status": "IN_PROGRESS"}}, status=202)
+        elif path == "/api/v1/orders" and "referenceId" in request.query:
+            self.assertNotIn("unhide", request.query)
+            data = {"statusCode": 0, "data": {"page": {"items": self.by_reference, "hasNext": False}}}
         elif path == "/api/v1/orders":
             self.assertEqual(request.query["orderId"], "ar-5")
             revealed = request.query.get("unhide") == "true"
             item = {"orderId": "ar-5", "status": "completed", "itemId": "us", "quantity": 2,
-                    "vouchers": [{"pin": p if revealed else "****"} for p in ("ar1", "ar2")]}
+                    "vouchers": [{"pin": p if revealed else "****", "serialNumber": "hidden-serial"} for p in ("ar1", "ar2")]}
             data = {"statusCode": 0, "data": {"page": {"items": [item]}}}
         else:
             self.fail(path)
@@ -126,7 +136,8 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
 
     async def select(self, name):
         buttons = await self.prompt()
-        self.assertEqual(len(buttons), 3)
+        self.assertEqual(len(buttons), 4)
+        self.assertEqual(buttons[-1][0]["text"], "Отменить")
         button = next(row[0] for row in buttons if row[0]["text"].startswith(name))
         self.assertIn("$19.75", button["text"])
         callback = {"id": "query", "from": {"id": 123}, "message": {"chat": {"type": "private", "id": 123}},
@@ -171,7 +182,88 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["referenceId"], self.flow.row("sale1")["reference"])
         self.assertEqual(body["orders"], [{"denominationId": "us", "quantity": 2, "isLongOrder": False, "fields": []}])
         self.assertIn(("/api/v1/orders", {"orderId": "ar-5", "unhide": "true"}), self.reads)
-        self.assertIn("ar2", self.api.paced.await_args.args[1]["content"])
+        text = self.api.paced.await_args.args[1]["content"]
+        self.assertTrue(text.startswith("Код 2 из 2\n\nar2\n\n"))
+        self.assertNotIn("hidden-serial", text)
+        self.assertNotIn("S/N", text)
+
+    async def test_approute_low_available_balance(self):
+        self.available = "0.4677"
+        self.price = "0.5355"
+        self.store.put("supplier_mode", "auto")
+        self.store.put("default_supplier", "approute")
+        buttons = await self.prompt()
+        self.assertNotIn("approute", str(buttons))
+        self.assertIn("dpgame", str(buttons))
+        self.assertIn("не хватает $0.6033", self.tg.offer.await_args.args[0])
+        self.assertFalse(self.charges)
+        await self.owner_menu("Плагины")
+        preview, _ = await self.owner_menu("AppRoute")
+        self.assertIn("Баланс AppRoute: 0,4677 USD", preview)
+
+    async def test_approute_balance_changes_after_click(self):
+        old = await self.select("approute")
+        self.available = "1.5"
+        await self.engine.accept(self.order)
+        self.assertEqual(self.flow.row("sale1")["stage"], "offers")
+        self.assertNotIn("approute", str(await self.prompt()))
+        self.flow.choose(old)
+        self.assertEqual(self.flow.row("sale1")["stage"], "offers")
+        self.assertFalse(self.charges)
+
+    async def test_approute_decline_manual_recovery(self):
+        self.rejection = {"statusCode": 10, "traceId": "test-123", "statusMessage": "private"}
+        token = await self.select("approute")
+        await self.engine.accept(self.order)
+        old = self.flow.row("sale1")
+        self.assertEqual(old["stage"], "hold")
+        self.assertIn("недостаточно средств", old["reason"])
+        self.assertIn("test-123", old["reason"])
+        self.assertNotIn("private", old["reason"])
+        self.assertEqual(old["reference"], old["rejected_reference"])
+        self.store.db.close()
+        self.boot()
+        self.store.put("supplier_mode", "auto")
+        self.store.put("default_supplier", "dpgame")
+        await self.owner_menu("Настройки выдачи")
+        _, buttons = await self.owner_menu("Журнал закупок")
+        action = buttons[0][0]
+        self.assertIn("Сверить", action)
+        self.by_reference = [{"orderId": "already-exists"}]
+        text, _ = await self.owner_menu(action)
+        self.assertIn("заблокирована", text)
+        self.assertEqual(self.flow.row("sale1")["stage"], "hold")
+        self.by_reference = []
+        self.engine.details.return_value = replace(self.order, status="REFUND")
+        await self.owner_menu("Журнал закупок")
+        text, _ = await self.owner_menu(action)
+        self.assertIn("недоступен", text)
+        self.engine.details.return_value = self.order
+        await self.owner_menu("Журнал закупок")
+        text, _ = await self.owner_menu(action)
+        self.assertIn("До вашего выбора", text)
+        self.assertIn(("/api/v1/orders", {"referenceId": old["reference"]}), self.reads)
+        self.assertNotEqual(self.flow.row("sale1")["reference"], old["reference"])
+        self.tg.offer.return_value = 556
+        await self.engine.accept(self.order)
+        self.flow.choose(token)
+        self.assertEqual(self.flow.row("sale1")["stage"], "offers")
+        self.assertEqual(len(self.charges), 1)
+        await self.select_current("dpgame")
+        await self.engine.accept(self.order)
+        self.assertEqual(self.flow.row("sale1")["stage"], "done")
+        self.assertEqual(len(self.charges), 2)
+
+    async def test_approute_unknown_error_stays_blocked(self):
+        self.rejection = {"statusCode": 99, "data": {"pin": "private"}}
+        await self.select("approute")
+        await self.engine.accept(self.order)
+        row = self.flow.row("sale1")
+        self.assertIsNone(row["rejected_reference"])
+        self.assertNotIn("private", row["reason"])
+        await self.flow.reopen_approute("sale1", row["reference"])
+        self.assertEqual(self.flow.row("sale1")["stage"], "hold")
+        self.assertEqual(len(self.charges), 1)
 
     async def test_requote_then_cancel(self):
         stale = await self.select("dpgame")
@@ -201,6 +293,20 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.charges), 1)
         self.api.paced.assert_not_awaited()
 
+    async def test_cheapest_auto_uses_available_total(self):
+        for action in ("Настройки выдачи", "Основной поставщик", "Самый дешёвый",
+                       "Режим выдачи", "Авто у основного"):
+            await self.owner_menu(action)
+        self.store.put("auto_since", self.order.created-1)
+        self.providers["approute"].quote = AsyncMock(return_value=Decimal("3"))
+        self.available = "2"
+        self.providers["dpgame"].quote = AsyncMock(return_value=Decimal("4"))
+        await self.engine.accept(self.order)
+        self.assertEqual(self.flow.row("sale1")["provider"], "dpgame")
+        self.providers["approute"].quote.assert_awaited_once_with("steam/us", 2)
+        self.assertEqual(len(self.charges), 1)
+        self.assertEqual(self.charges[0][0], "/api/store/positions/purchase")
+
     async def test_auto_and_instruction(self):
         self.store.put("supplier_mode", "auto")
         self.store.put("auto_since", self.order.created-1)
@@ -216,7 +322,7 @@ class Suppliers(unittest.IsolatedAsyncioTestCase):
         for name, provider in self.providers.items():
             with self.assertRaises(Unavailable):
                 await provider.quote(self.skus[name], 2)
-        self.assertEqual(await self.prompt(), [])
+        self.assertEqual([r[0]["text"] for r in await self.prompt()], ["Отменить"])
         self.assertFalse(self.charges)
 
     async def test_ambiguous_chat(self):

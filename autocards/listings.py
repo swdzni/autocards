@@ -4,7 +4,12 @@ import logging
 import re
 from decimal import Decimal
 
-from .models import offer_id
+from .api import ApiError
+from .pricing import PERIODS
+from .ggsel import number, selected_variants, variant_key
+from .ggsel_pricing import ListingPrice, display, variant_label
+from .models import marketplace, offer_id
+from .plugins.suppliers.base import CatalogEntry
 from .supplier_menu import BRANDS, SupplierMenu
 
 
@@ -23,19 +28,73 @@ class Listings:
         self.picker = SupplierMenu(self.flow) if self.flow else None
         self.step = None
         self.page = 0
+        self.platform = None
         self.offer = None
         self.options = {}
         self.suggestions = {}
+        self.pricing = None
+        self.price_error = None
+        self.comparisons = {}
+
+    async def priced_card(self):
+        self.comparisons = {}
+        if self.pricing and self.pricing.net is not None and marketplace(self.offer) == "GGsel" and self.flow:
+            mappings = self.flow.mappings(self.offer)
+            names = sorted(mappings.keys() & self.providers.keys())
+            prices = await asyncio.gather(*(self.providers[n].quote(mappings[n], 1) for n in names),
+                                          return_exceptions=True)
+            rate = self.engine.rate
+            source = "вручную" if self.engine.manual_rate else "GGsel"
+            for name, price in zip(names, prices):
+                result = (self.pricing.comparison(price, rate, source, self.engine.card_factor) if isinstance(price, Decimal)
+                          else "Цена закупки сейчас недоступна.")
+                brief = result.splitlines()[1] if "\n" in result else result
+                self.comparisons[name] = (self.offer, mappings[name], result, brief)
+        return self.card()
+
+    def description(self):
+        title = self.store.listing(self.offer)
+        if marketplace(self.offer) != "GGsel":
+            return title
+        return title + "\n\n" + (self.price_error or self.pricing.summary())
+
+    async def refresh_price(self):
+        self.pricing = None
+        self.comparisons = {}
+        self.price_error = None
+        if marketplace(self.offer) != "GGsel":
+            return
+        if not self.engine.ggsel:
+            self.price_error = "GGsel не подключён. Проверка параметров недоступна."
+            return
+        try:
+            offer = await self.engine.ggsel.offer(self.offer)
+            options = await self.engine.ggsel.options(self.offer)
+            variants = selected_variants(self.offer, options)
+            if variants is None:
+                self.price_error = "Параметры GGsel изменились. Добавьте ссылку заново и выберите доступный вариант."
+                return
+            self.pricing = ListingPrice.calculate(offer, variants)
+        except (ApiError, ValueError) as exc:
+            self.price_error = "Не удалось проверить параметры GGsel. Обновите расчёт."
+            logging.warning("Проверка объявления %s: %s", self.offer, exc)
+
+    def open_directory(self, platform=None):
+        self.platform = platform
+        self.page = 0
+        return self.directory()
 
     def directory(self):
         rows = self.db.execute("""SELECT offer, max(label) FROM
             (SELECT offer,label FROM supplier_items UNION ALL SELECT offer,'' FROM bindings)
             GROUP BY offer ORDER BY offer""").fetchall()
+        if self.platform:
+            rows = [(oid, label) for oid, label in rows if marketplace(oid) == self.platform]
         self.page = min(self.page, max(0, (len(rows) - 1) // 8))
         start = self.page * 8
         self.options = {}
         for i, (oid, label) in enumerate(rows[start:start + 8], start + 1):
-            title = f"{label[:55]} · {oid[:8]}" if label else oid
+            title = self.store.listing_label(oid, label)
             self.options[f"{i}. {title}"] = oid
         buttons = [[key] for key in self.options]
         nav = []
@@ -46,38 +105,64 @@ class Listings:
         if nav:
             buttons.append(nav)
         self.step = "directory"
-        return f"Отслеживаемые объявления: {len(rows)}", buttons + [["Добавить объявление"], ["Меню"]]
+        title = f"Отслеживаемые объявления: {len(rows)}"
+        if self.platform:
+            title = f"{self.platform} — {self.engine.connections[self.platform]}\n" + title
+        return title, buttons + [["Добавить объявление"], ["Площадки", "Меню"]]
 
     def card(self, notice=None):
         items = {name: (label, sku) for name, label, sku in self.db.execute(
             "SELECT provider,label,sku FROM supplier_items WHERE offer=?", (self.offer,))}
         modules = {name for oid, name in self.store.bindings() if oid == self.offer}
-        lines = [f"https://starvell.com/offers/{self.offer}",
-                 "Отслеживается" if items or modules else "Пока нет привязок"]
+        listing = self.store.listing(self.offer)
+        title = listing.splitlines()[0]
+        if marketplace(self.offer) == "Starvell":
+            label = next((label for label, _ in items.values() if label), self.offer)
+            title = "Starvell · " + label
+        lines = [title, "Отслеживается" if items or modules else "Пока нет привязок"]
         if notice:
             lines.append(notice)
         buttons = []
-        if self.providers.keys() - items.keys():
+        if self.price_error:
+            lines.append(self.price_error)
+        elif self.pricing:
+            if self.pricing.net is not None:
+                unit = self.pricing.currency
+                lines.append(f"\nЦена {display(self.pricing.total)} {unit}   →   {display(self.pricing.net)} {unit} после комиссий")
+                if self.engine.card_factor > 1:
+                    lines.append(f"На карту ≈ {display(self.pricing.net / self.engine.card_factor)} {unit}")
+            else:
+                lines.append(self.pricing.summary())
+        if self.comparisons:
+            lines.append("\nПрибыль за 1 код")
+        for name, (label, sku) in sorted(items.items()):
+            brand = BRANDS.get(name, name)
+            comparison = self.comparisons.get(name)
+            if comparison and comparison[:2] == (self.offer, sku) and not self.price_error:
+                lines.append(f"{brand}  ·  " + comparison[3].removeprefix("Прибыль "))
+            else:
+                lines.append(f"{brand}  ·  {label or sku}" if name in self.providers else f"{brand} · отключён")
+        if items or self.engine.pricer.rule(self.offer):
+            rule = self.engine.pricer.rule(self.offer)
+            state = f"{rule[0]}%" if rule and rule[1] else ("пауза" if rule else "выкл.")
+            lines.append(f"\nАвтоцена · {state}")
+            buttons.append(["Автоцена", "Расчёт"] if self.pricing else ["Автоцена"])
+        elif self.pricing:
+            buttons.append(["Расчёт"])
+        if marketplace(self.offer) == "GGsel":
+            buttons.append(["Обновить расчёт"])
+        if not self.price_error and self.providers.keys() - items.keys():
             buttons.append(["Подобрать товары"])
         self.options = {}
-        for name in sorted(BRANDS.keys() | self.providers.keys() | items.keys()):
+        for name in sorted(self.providers.keys() | items.keys()):
             brand = BRANDS.get(name, name)
-            label, sku = items.get(name, ("", ""))
-            if sku:
-                status = label or "Товар № " + sku
-                if name not in self.providers:
-                    status += " (поставщик не подключён)"
-            else:
-                status = "нет привязки" if name in self.providers else "поставщик не подключён"
-            lines.append(f"{brand} — {status}")
-            if not sku and name not in self.providers:
-                continue
             self.options[brand] = ("provider", name)
             buttons.append([brand])
         for name in sorted(self.engine.plugins.keys() | modules):
             key = "Модуль " + name
             self.options[key] = ("module", name)
-            lines.append(key + (" — привязан" if name in modules else " — нет привязки"))
+            if name in modules:
+                lines.append(key + " — привязан")
             buttons.append([key])
         self.step = "card"
         return "\n".join(lines), buttons + [["Объявления", "Меню"]]
@@ -110,7 +195,7 @@ class Listings:
         names = sorted(self.providers.keys() - self.flow.mappings(self.offer).keys())
         results = await asyncio.gather(*(self.find(n, brand, product) for n in names), return_exceptions=True)
         self.suggestions = {}
-        lines = [f"https://starvell.com/offers/{self.offer}", "Проверьте номинал и регион перед привязкой."]
+        lines = [self.description(), "Проверьте номинал и регион перед привязкой."]
         for name, result in zip(names, results):
             if isinstance(result, Exception):
                 logging.warning("Подбор для объявления %s, поставщик %s: %s",
@@ -142,30 +227,234 @@ class Listings:
                 "Бот поищет карту у подключённых поставщиков, для которых ещё не выбран товар.",
                 buttons + [["К объявлению"]])
 
+    async def open_ggsel(self, url, plugin=None, remove=False, sku=""):
+        self.offer = offer_id(url)
+        self.plugin = plugin
+        self.direct_sku = sku if not remove else ""
+        self.url = url.split("?")[0].split("#")[0]
+        if remove:
+            keys = self.db.execute("SELECT offer FROM gg_listings WHERE offer=? OR offer LIKE ?",
+                                   (self.offer, self.offer + ":%")).fetchall()
+            self.options = {f"{i}. {self.store.listing_label(key)}": key for i, (key,) in enumerate(keys, 1)
+                            if self.store.is_bound(key)}
+            self.step = "saved_variants"
+            if not self.options:
+                return "У этого объявления нет привязок.", [["Объявления"]]
+            return "Выберите привязку для удаления.", [[k] for k in self.options] + [["Объявления"]]
+        if not self.engine.ggsel:
+            self.step = "url"
+            return "Для GGsel заполните GGSEL_SELLER_ID и GGSEL_API_KEY в .env и перезапустите бота.", [["Объявления"]]
+        try:
+            offer = await self.engine.ggsel.offer(self.offer)
+            self.options_left = await self.engine.ggsel.options(self.offer)
+        except (ApiError, ValueError) as exc:
+            self.step = "url"
+            logging.warning("GGsel, объявление %s: %s", self.offer, exc)
+            return f"Не удалось проверить объявление GGsel. {exc}", [["Объявления"]]
+        self.price_error = None
+        self.comparisons = {}
+        self.gg_offer = offer
+        self.variants = []
+        self.checked = {}
+        self.labels = [offer.get("title_ru") or offer.get("title_en") or self.offer]
+        category = offer.get("category") or {}
+        self.category = category.get("title") or "—"
+        self.pairs = []
+        return await self.pick_variant()
+
+    async def pick_variant(self):
+        if self.options_left:
+            option = self.options_left[0]
+            self.options = {}
+            current = ListingPrice.calculate(self.gg_offer, self.variants)
+            multiple = option.get("type") == "check_box"
+            for i, variant in enumerate(option["variants"], 1):
+                if variant.get("status") != "active":
+                    continue
+                vid = number(variant["id"])
+                title = variant.get("title_ru") or variant.get("title_en") or vid
+                marker = "✓ " if vid in self.checked else ""
+                delta = variant_label(variant, current.currency)
+                self.options[f"{marker}{i}. {title[:48]} · {delta}"] = (variant, title)
+            if not self.options and option.get("is_required", True):
+                self.step = "url"
+                return "У этой опции GGsel нет доступных вариантов.", [["Объявления"]]
+            self.step = "variant"
+            prompt = option.get("title_ru") or option.get("title_en") or "Вариант"
+            lines = ["GGsel · " + " · ".join(self.labels), "Выберите параметр «" + prompt + "»"]
+            if current.total is not None:
+                lines.append(f"До выбора · {display(current.total)} {current.currency}")
+            buttons = [[label] for label in self.options]
+            if multiple and self.checked:
+                buttons.append(["Применить выбранные"])
+            if not option.get("is_required", True):
+                buttons.append(["Без этого параметра"])
+            self.variant_view = ("\n".join(lines), buttons + [["Объявления"]])
+            return self.variant_view
+        self.pricing = ListingPrice.calculate(self.gg_offer, self.variants)
+        self.offer = variant_key(self.offer, self.pairs)
+        self.db.execute("INSERT OR REPLACE INTO gg_listings(offer,url,title,category) VALUES(?,?,?,?)",
+                        (self.offer, self.url, " · ".join(self.labels), self.category))
+        return await self.open_plugin()
+
+    async def open_plugin(self):
+        card = self.card()
+        if self.plugin:
+            kind, name = self.plugin
+            if kind == "provider" and self.direct_sku and name in self.providers:
+                self.providers[name].validate(self.direct_sku)
+                self.picker.provider = name
+                self.picker.offer = self.offer
+                self.picker.selected = CatalogEntry(self.direct_sku, "")
+                self.picker.step = "confirm_sku"
+                self.step = "picker"
+                return self.picker_view(await self.picker.item_preview())
+            label = BRANDS[name] if kind == "provider" else "Модуль " + name
+            if label in self.options:
+                return await self.handle(label)
+        return card
+
+    def picker_view(self, result):
+        prompt, buttons = result
+        if self.picker.step == "confirm_sku" and self.pricing:
+            prompt += "\n\n" + self.pricing.summary()
+        return prompt, [[("К объявлению" if key == "Меню" else key) for key in row] for row in buttons]
+
+    def price_menu(self):
+        self.step = "price_menu"
+        rule = self.engine.pricer.rule(self.offer)
+        title = self.store.listing(self.offer).splitlines()[0]
+        text = f"Автоцена · {title}\n\n"
+        buttons = [["Настроить автоцену"]]
+        if rule:
+            interval = next((name for name, seconds in PERIODS.items() if seconds == rule[1]), "пауза")
+            text += f"Маржа {rule[0]}%  ·  {interval}\n{rule[4]}"
+            buttons.append(["Отключить автоцену"])
+        else:
+            text += "Выключена. Сначала покажу расчёт."
+        return text, buttons + [["К объявлению", "Меню"]]
+
+    async def price_action(self, value):
+        pricer = self.engine.pricer
+        back = [["К объявлению", "Меню"]]
+        if self.step == "price_menu":
+            if value == "Отключить автоцену":
+                pricer.disable(self.offer)
+                return self.price_menu()
+            if value != "Настроить автоцену":
+                return self.price_menu()
+            self.observed = None
+            if marketplace(self.offer) == "Starvell":
+                self.step = "price_current"
+                return "Проверка цены Starvell\n\nВведите текущую цену продавца в рублях из кабинета для сверки единиц API.", back
+            self.step = "price_margin"
+            return self.margin_prompt()
+        if self.step in ("price_current", "price_margin"):
+            raw = value.strip().removesuffix("%").replace(",", ".")
+            if not re.fullmatch(r"[0-9]{1,9}(?:[.][0-9]{1,2})?", raw):
+                return "Введите число, например 35 или 32,5.", back
+            if self.step == "price_current":
+                self.observed = Decimal(raw)
+                self.step = "price_margin"
+                return self.margin_prompt()
+            self.margin = Decimal(raw)
+            if not 0 <= self.margin < 100:
+                return self.margin_prompt()
+            self.step = "price_period"
+            return "Как часто пересчитывать цену?", [[v] for v in PERIODS] + back
+        if self.step == "price_period" and value in PERIODS:
+            try:
+                self.plan = await pricer.plan(self.offer, self.margin, observed=self.observed)
+            except (ApiError, ValueError) as exc:
+                self.engine.denied(exc)
+                return f"Расчёт недоступен\n\n{exc}", back
+            self.step = "price_confirm"
+            self.period = PERIODS[value]
+            title = self.store.listing(self.offer).splitlines()[0]
+            text = (f"Автоцена · {title}\n\n{self.plan.summary()}\n\nЦелевая маржа {self.margin}% · {value}\n"
+                    f"Первая запись через {value}. Бот будет менять цену на площадке по актуальным котировкам.")
+            return text, [["Включить автоцену"]] + back
+        if self.step == "price_confirm" and value == "Включить автоцену":
+            pricer.configure(self.plan, self.margin, self.period)
+        return self.price_menu()
+
+    @staticmethod
+    def margin_prompt():
+        return ("Целевая маржа\n\nДоля прибыли в сумме после комиссий. Введите процент от 0 до 99,99.",
+                [["20%", "30%", "40%"], ["К объявлению", "Меню"]])
+
     async def handle(self, value):
         if value == "Объявления":
-            self.page = 0
-            return self.directory()
-        if value == "К объявлению" and self.offer:
+            return self.open_directory()
+        if value == "К объявлению" and self.offer and self.step not in ("url", "variant", "saved_variants", "directory"):
             return self.card()
         if self.step == "directory":
             if value == "Добавить объявление":
                 self.step = "url"
-                return "Пришлите ссылку на объявление Starvell.", [["Объявления"]]
+                target = self.platform or "Starvell или GGsel"
+                return f"Пришлите ссылку на объявление {target}.", [["Объявления"]]
             if value in self.options:
                 self.offer = self.options[value]
-                return self.card()
+                await self.refresh_price()
+                return await self.priced_card()
             if value in ("Назад по списку", "Дальше по списку"):
                 self.page = max(0, self.page + (1 if value == "Дальше по списку" else -1))
             return self.directory()
+        if self.step == "variant":
+            option = self.options_left[0]
+            if value in self.options:
+                variant, title = self.options[value]
+                vid = number(variant["id"])
+                if vid in self.checked:
+                    del self.checked[vid]
+                else:
+                    self.checked[vid] = (variant, title)
+                if option.get("type") == "check_box":
+                    return await self.pick_variant()
+            elif value == "Без этого параметра" and not option.get("is_required", True):
+                self.checked.clear()
+            elif value != "Применить выбранные" or not self.checked:
+                return self.variant_view
+            for vid, (variant, title) in self.checked.items():
+                self.pairs.append((number(option["id"]), vid))
+                self.labels.append(title)
+                self.variants.append(variant)
+            self.checked.clear()
+            self.options_left.pop(0)
+            return await self.pick_variant()
+        if self.step == "saved_variants":
+            if value not in self.options:
+                return "Выберите строку из списка.", [[label] for label in self.options] + [["Объявления"]]
+            self.offer = self.options[value]
+            await self.refresh_price()
+            return await self.open_plugin()
         if self.step == "url":
             try:
                 self.offer = offer_id(value)
+                if self.platform and marketplace(self.offer) != self.platform:
+                    return f"Пришлите ссылку на объявление {self.platform}.", [["Объявления"]]
+                if marketplace(self.offer) == "GGsel":
+                    return await self.open_ggsel(value)
             except ValueError as exc:
                 return str(exc), [["Объявления"]]
+            self.price_error = self.pricing = None
             return self.card()
+        if self.step and self.step.startswith("price_"):
+            return await self.price_action(value)
         if self.step == "card":
-            if value == "Подобрать товары" and self.providers:
+            if value == "Автоцена":
+                return self.price_menu()
+            if value == "Расчёт" and self.pricing:
+                lines = [self.description()]
+                if self.engine.card_factor > 1:
+                    lines.append("Вывод на карту · 2%")
+                for name, (_, _, result, _) in self.comparisons.items():
+                    lines.append(BRANDS.get(name, name) + "\n" + result)
+                return "\n\n".join(lines), [["Обновить расчёт"], ["К объявлению", "Меню"]]
+            if value == "Обновить расчёт":
+                await self.refresh_price()
+                return await self.priced_card()
+            if value == "Подобрать товары" and self.providers and not self.price_error:
                 return self.query_prompt()
             if value not in self.options:
                 return self.card()
@@ -178,23 +467,34 @@ class Listings:
             else:
                 exists = (self.offer, self.name) in self.store.bindings()
                 enabled = self.name in self.engine.plugins
+            enabled = enabled and not self.price_error
             self.step = "manage"
             buttons = ([["Заменить товар" if exists else "Привязать товар"]] if enabled and self.kind == "provider" else [])
             if enabled and self.kind == "module" and not exists:
                 buttons.append(["Привязать модуль"])
             if exists:
                 buttons.append(["Удалить привязку"])
-            lines = [value, f"https://starvell.com/offers/{self.offer}"]
+            lines = [value, self.description()]
             if self.kind == "provider" and exists:
                 label, sku = item
                 lines.extend(filter(None, [label, "Номер товара в каталоге: " + sku]))
                 if enabled:
                     lines.extend(await SupplierMenu.purchase_terms(self.providers[self.name], sku))
             return "\n".join(lines), buttons + [["К объявлению"]]
+        if (self.step, value) in (("manage", "Привязать модуль"), ("picker", "Подтвердить привязку"),
+                                   ("suggestions", "Привязать найденные")) and marketplace(self.offer) == "GGsel":
+            previous = self.pricing
+            await self.refresh_price()
+            if self.price_error:
+                return self.card()
+            if previous != self.pricing:
+                return self.card("Цена или комиссии изменились. Проверьте расчёт и повторите выбор товара.")
         if self.step == "manage":
             if value == "Удалить привязку":
                 self.step = "remove"
-                return f"Удалить привязку {self.name} к {self.offer}?", [["Да, удалить"], ["К объявлению"]]
+                return f"Удалить привязку {self.name}?\n{self.store.listing(self.offer)}", [["Да, удалить"], ["К объявлению"]]
+            if self.price_error:
+                return self.card()
             if self.kind == "module" and value == "Привязать модуль" and self.name in self.engine.plugins:
                 self.store.bind(self.offer, self.name)
                 return self.card("Модуль привязан.")
@@ -209,16 +509,18 @@ class Listings:
             if self.picker.step in ("search", "results"):
                 result = await self.picker.browse(value)
             elif value == "Обновить данные" and self.picker.step == "confirm_sku":
+                await self.refresh_price()
+                if self.price_error:
+                    return self.card()
                 result = await self.picker.item_preview()
             else:
                 result = self.picker.handle(value)
             if self.picker.step is None:
                 return self.card("Привязка сохранена.")
-            prompt, buttons = result
-            return prompt, [[("К объявлению" if key == "Меню" else key) for key in row] for row in buttons]
+            return self.picker_view(result)
         if self.step == "remove" and value == "Да, удалить":
             if self.kind == "provider":
-                self.db.execute("DELETE FROM supplier_items WHERE offer=? AND provider=?", (self.offer, self.name))
+                self.store.unbind_supplier(self.offer, self.name)
             else:
                 self.store.bind(self.offer, self.name, remove=True)
             return self.card("Привязка удалена.")
@@ -228,14 +530,8 @@ class Listings:
             if value == "Изменить запрос":
                 return self.query_prompt()
             if value == "Привязать найденные" and self.suggestions:
-                self.db.execute("BEGIN")
-                try:
-                    self.db.executemany("INSERT OR IGNORE INTO supplier_items(offer,provider,sku,label) VALUES(?,?,?,?)",
-                                        [(self.offer, n, item.sku, item.name) for n, item in self.suggestions.items()])
-                    self.db.commit()
-                except Exception:
-                    self.db.rollback()
-                    raise
+                self.store.bind_suppliers(self.offer, [(n, item.sku, item.name)
+                                                       for n, item in self.suggestions.items()])
                 self.suggestions = {}
                 return self.card("Подтверждённые привязки сохранены.")
         return self.card()

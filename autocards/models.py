@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 import re
 from string import Formatter
 from urllib.parse import urlsplit
@@ -7,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 
 class ContractError(ValueError):
-    """Unexpected Starvell response. Never include a raw response in this error."""
+    """Unexpected marketplace response. Never include a raw response in this error."""
 
 
 def identifier(value, field="id"):
@@ -28,10 +29,18 @@ def instant(value):
 
 def offer_id(url):
     parsed = urlsplit(url.strip())
+    if parsed.scheme == "https" and parsed.netloc in ("ggsel.net", "ggsel.com", "www.ggsel.net", "www.ggsel.com"):
+        product = re.fullmatch(r"/(?:(?:en|ru)/)?catalog/product/(?:[^/]+-)?([1-9][0-9]*)/?", parsed.path)
+        if product:
+            return "ggsel:" + product[1]
     match = re.fullmatch(r"/offers/([A-Za-z0-9_-]{1,128})/?", parsed.path)
     if parsed.scheme != "https" or parsed.netloc != "starvell.com" or not match:
-        raise ValueError("Введите ссылку вида https://starvell.com/offers/ID")
+        raise ValueError("Пришлите ссылку https://starvell.com/offers/ID или https://ggsel.net/catalog/product/название-ID")
     return match[1]
+
+
+def marketplace(key):
+    return "GGsel" if key.startswith("ggsel:") else "Starvell"
 
 
 def validate_template(value, limit):
@@ -60,6 +69,35 @@ class Order:
 
     quantity: int | None = None
     fulfillable: bool = True
+    currency: str = "RUB"
+    credited: Decimal | None = None
+    gross: Decimal | None = None
+    estimated_usd: Decimal | None = None
+
+    def payment_summary(self):
+        if self.platform != "GGsel":
+            return "К получению до вывода: " + self.values()["proceeds"]
+        lines = []
+        unit = "₽" if self.currency == "RUB" else self.currency
+        if self.gross is not None:
+            lines.append(f"Оплата {self.gross:.2f} {unit}".replace(".", ","))
+            if self.credited is not None and self.credited <= self.gross:
+                lines.append(f"Удержано {self.gross - self.credited:.2f} {unit}".replace(".", ","))
+        result = " · ".join(lines)
+        result += ("\n" if lines else "") + "После комиссий: " + self.values()["proceeds"]
+        if self.estimated_usd is not None:
+            result += f" ≈ ${self.estimated_usd:.2f}"
+        return result
+
+    @property
+    def platform(self):
+        return marketplace(self.id)
+
+    @property
+    def revenue(self):
+        if self.credited is not None:
+            return self.credited
+        return Decimal(self.proceeds) / 100 if self.proceeds is not None else None
 
     fields = ("date", "product", "group", "buyer", "order", "proceeds")
 
@@ -100,10 +138,12 @@ class Order:
                         or details.get("instantDelivery") or details.get("deliveredGoods")))
 
     def values(self):
-        amount = self.proceeds
+        amount = self.revenue
+        unit = "₽" if self.currency == "RUB" else self.currency
+        value = format(amount, ".2f" if self.currency == "RUB" else "f").replace(".", ",") if amount is not None else None
         return dict(date=datetime.fromtimestamp(self.created, ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y"),
                     product=self.product, group=self.group, buyer=self.buyer, order=self.short,
-                    proceeds=f"{amount // 100},{amount % 100:02d} ₽" if amount is not None else "нет данных")
+                    proceeds=f"{value} {unit}" if value else "нет данных")
 
     def render(self, template, limit):
         result = template.format_map(self.values())
