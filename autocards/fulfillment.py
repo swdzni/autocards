@@ -40,6 +40,14 @@ class Fulfillment:
                 "date": values["date"], "credit": values["proceeds"]}
         if order.platform == "Starvell" and order.revenue is not None:
             data["payout"] = payout_summary(order.revenue)
+        if order.platform == "GGsel" and order.currency in ("RUB", "USD") and order.revenue is not None:
+            fx = self.engine.gg_fx(order.paid)
+            data["estimate"] = dict(currency=order.currency, paid=order.paid, revenue=str(order.revenue),
+                                    cost=str(cost) if cost is not None else None,
+                                    purchase=str(fx.purchase) if fx else None,
+                                    credit=str(fx.credit) if fx else None, source=fx.source if fx else None)
+            if fx:
+                data["payout"] = fx.balance_line(order.revenue, order.currency)
         if order.gross is not None:
             unit = "₽" if order.currency == "RUB" else order.currency
             data["gross"] = f"{order.gross:.2f} {unit}".replace(".", ",")
@@ -54,29 +62,26 @@ class Fulfillment:
         if revenue is None:
             return "нет данных о зачислении"
         price = Decimal(cost)
-        rate = self.engine.rate_for(order.platform)
-        gg = order.platform == "GGsel"
-        if gg and (order.currency == "USD" or (not rate and order.estimated_usd is not None)):
-            credit = order.estimated_usd if order.currency != "USD" else revenue
-            net = credit / self.engine.card_factor
-            profit = net - price
-            value = f"{profit * rate:+.2f} ₽" if rate else f"{profit:+.3f} USD"
-        elif order.currency == "RUB" and rate:
-            net = revenue / self.engine.card_factor if gg else payout(revenue)
-            profit = net - price * rate
-            value = f"{profit:+.2f} ₽"
-        else:
+        if order.platform == "GGsel":
+            fx = self.engine.gg_fx(order.paid)
+            if order.currency not in ("RUB", "USD"):
+                return "валюта не поддерживается"
+            if fx:
+                return fx.profit(revenue, order.currency, price)
+            return "нет курса ЦБ для расчёта"
+        rate = self.engine.rate_for("Starvell")
+        if not rate:
             return "нет курса для расчёта"
+        net = payout(revenue)
+        profit = net - price * rate
         share = f"  ·  {profit / net:.1%}" if net else ""
-        return "≈ " + (value + share).replace(".", ",")
+        return "≈ " + (f"{profit:+.2f} ₽" + share).replace(".", ",")
 
     def cost_note(self, order):
-        lines = []
-        if order.platform == "GGsel" and self.engine.card_factor > 1:
-            lines.append("Вывод на карту 2%")
-        if self.engine.rate_for(order.platform):
-            lines.append(self.engine.rate_label if order.platform == "GGsel" else self.engine.star_rate_label)
-        return "  ·  ".join(lines)
+        if order.platform == "GGsel":
+            fx = self.engine.gg_fx(order.paid)
+            return fx.note(order.currency) if fx else ""
+        return self.engine.star_rate_label if self.engine.rate_for("Starvell") else ""
 
     def mappings(self, offer):
         return dict(self.db.execute("SELECT provider,sku FROM supplier_items WHERE offer=?", (offer,)))
@@ -216,7 +221,7 @@ class Fulfillment:
         buttons = [[{"text": f"{n} · ${options[n][1]}", "callback_data": f"buy:{row['id']}:{rev}:{n}"}] for n in names]
         buttons.append([{"text": "Отменить", "callback_data": f"cancel:{row['id']}:{rev}:order"}])
         text = order.platform + " · " + order.render("#{order} · {buyer}\n{group} · {product}", 2000) + f" × {order.quantity}"
-        text += "\n" + order.payment_summary()
+        text += "\n" + order.payment_summary(self.engine.gg_fx(order.paid) if order.platform == "GGsel" else None)
         title = text
         text += "\n\nПрибыль и маржа" if options else "\n\nНет доступных предложений"
         for name in names:
@@ -421,7 +426,7 @@ class Fulfillment:
             self.db.execute("UPDATE purchases SET stage='ready',sent=? WHERE id=?", (idx + 1, row["id"]))
         cost = json.loads(row["options"])[row["provider"]][1]
         summary = f"{order.platform} · #{order.short} · {order.buyer}\n{order.product} × {order.quantity}"
-        summary += "\n" + order.payment_summary() + f"\nЗакупка {cost} USD"
+        summary += "\n" + order.payment_summary(self.engine.gg_fx(order.paid) if order.platform == "GGsel" else None) + f"\nЗакупка {cost} USD"
         margin = self.margin(order, cost)
         if margin:
             summary += " · " + margin

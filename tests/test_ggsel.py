@@ -1,9 +1,10 @@
 import hashlib
+import json
 import time
 from dataclasses import replace
 from decimal import Decimal
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 from aiohttp import web
@@ -12,11 +13,12 @@ from aiohttp.test_utils import TestServer
 from autocards.admin import Admin
 from autocards.engine import Engine
 from autocards.fulfillment import Fulfillment
-from autocards.ggsel import GGsel, parse_order, sale_rate
+from autocards.ggsel import GGsel, parse_order
 from autocards.ggsel_pricing import ListingPrice
 from autocards.models import ContractError, offer_id
 from autocards.plugins.suppliers.base import Receipt
 from autocards.store import Store
+from autocards.rates import day
 
 
 URL = "https://ggsel.net/en/catalog/product/roblox-123?ref=owner"
@@ -221,7 +223,7 @@ class GGselIntegration(unittest.IsolatedAsyncioTestCase):
         await self.engine.gg_sales()
         text, buttons = self.tg.offer.await_args.args
         self.assertIn("51,0%", text)
-        self.assertIn("Вывод на карту 2%", text)
+        self.assertIn("карта 2%", text)
         self.assertIn("GGsel", text)
         self.assertNotIn("buyer@example.com", text)
         token = buttons[0][0]["callback_data"]
@@ -247,8 +249,8 @@ class GGselIntegration(unittest.IsolatedAsyncioTestCase):
         self.supplier.quote.return_value = Decimal("0.599")
         await self.engine.gg_sales()
         text = self.tg.offer.await_args.args[0]
-        for snippet in ("Оплата 90,00 ₽", "Удержано 8,28 ₽", "После комиссий: 81,72 ₽ ≈ $0.99",
-                        "≈ +26,21 ₽", "32,7%", "90,00 ₽/$ · вручную"):
+        for snippet in ("Оплата 90,00 ₽", "Удержано 8,28 ₽", "После комиссий: 81,72 ₽", "Баланс ≈ $0.91",
+                        "≈ +26,38 ₽", "32,9%", "90,0000 ₽/$ (вручную)"):
             self.assertIn(snippet, text)
         self.assertNotIn("82.57", text)
         self.tg.send.assert_not_awaited()  # The offer card is also the order notification.
@@ -262,9 +264,69 @@ class GGselIntegration(unittest.IsolatedAsyncioTestCase):
         self.tg.edit_card.assert_awaited_once()
         mid, text, buttons = self.tg.edit_card.await_args.args
         self.assertEqual(mid, 55)
-        self.assertIn("87,91 ₽/$ · вручную", text)
+        self.assertIn("87,9100 ₽/$ (вручную)", text)
         self.assertEqual(buttons[-1][0]["text"], "Отменить")
         self.supplier.purchase.assert_not_awaited()
+
+    async def test_real_example_credit_withdrawal_and_settlement(self):
+        self.bind()
+        self.invoice.update(amount="790", profit="705.47", currency_type="RUB", cnt_goods="1",
+                            date_pay="2026-12-29T16:23:00+03:00")
+        self.engine.usd_rub = Decimal("81.9726")
+        self.supplier.quote.return_value = Decimal("6")
+        self.supplier.purchase.return_value = Receipt("remote", ("ABC-TEST",))
+        await self.engine.gg_sales()
+        text, buttons = self.tg.offer.await_args.args
+        for field in ("790,00 ₽", "84,53 ₽", "705,47 ₽", "$8.61", "691,95 ₽", "+200,11 ₽"):
+            self.assertIn(field, text)
+        self.flow.choose(buttons[0][0]["callback_data"])
+        await self.engine.gg_sales()
+        original = self.flow.row("ggsel:41")
+        self.assertEqual(original["stage"], "done")
+        self.engine.usd_rub = Decimal(90)
+        _, buttons = await self.menu("Заказы GGsel")
+        detail, _ = await self.menu(buttons[0][0])
+        for field in ("$8.61", "759,71 ₽", "+267,87 ₽", "81,9726 ₽/$"):
+            self.assertIn(field, detail)
+        await self.menu("Уточнить зачисление")
+        await self.menu("8,60")
+        self.assertEqual(self.flow.row("ggsel:41")["history"], original["history"])
+        detail, _ = await self.menu("Сохранить суммы")
+        self.assertIn("$8.60", detail)
+        self.assertIn("758,82 ₽", detail)
+        await self.menu("Учесть выплату")
+        error, _ = await self.menu("-1 99")
+        self.assertIn("две суммы", error)
+        await self.menu("750,55 500")
+        detail, _ = await self.menu("Сохранить суммы")
+        self.assertIn("250,55 ₽", detail)
+        self.engine.usd_rub = Decimal("100")
+        _, buttons = await self.menu("Заказы GGsel")
+        detail, _ = await self.menu(buttons[0][0])
+        self.assertIn("250,55 ₽", detail)
+        self.assertNotIn("Прогноз", detail)
+        self.assertEqual(self.flow.row("ggsel:41")["receipt_title"], original["receipt_title"])
+        self.assertEqual(len(self.sent), 1)
+        self.supplier.purchase.assert_awaited_once()
+
+    async def test_old_gg_history_uses_rate_for_sale_day_once(self):
+        history = json.dumps(dict(date="10.12.2026", credit="81,72 ₽", cost="$0.599", profit="legacy"))
+        self.store.db.execute("""INSERT INTO purchases(oid,reference,offer,buyer,quantity,stage,history)
+            VALUES('ggsel:41','ref','ggsel:123','buyer',1,'done',?)""", (history,))
+        self.engine.usd_rub = None
+        self.store.put("cbr/" + day().isoformat(), "90")
+        with patch("autocards.rates.fetch_cbr", return_value=(day(), Decimal(80))) as fetch:
+            for _ in range(2):
+                _, buttons = await self.menu("Заказы GGsel")
+                text, buttons = await self.menu(buttons[0][0])
+                self.assertIn("$1.02", text)
+                self.assertIn("90,00 ₽", text)
+                self.assertIn("ЦБ 10.12", text)
+                self.assertIn(["Уточнить зачисление"], buttons)
+            fetch.assert_awaited_once()
+            self.assertEqual(fetch.await_args.args[1].isoformat(), "2026-12-10")
+        self.assertEqual(self.flow.row("ggsel:41")["history"], history)
+        self.assertEqual(self.invoice_reads, 0)
 
     def test_missing_net_is_never_replaced_by_gross(self):
         order = parse_order(INVOICE | {"profit": None}, "41", "42")
@@ -331,17 +393,16 @@ class GGselIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_profit_visible_on_listing(self):
         self.bind()
-        self.store.put("conversion_checked", time.time())
-        self.store.put("conversion_usd", "80")
+        self.store.put("cbr/" + day().isoformat(), "80")
         self.engine.usd_rub = None
         self.supplier.quote.return_value = Decimal("0.6")
         _, buttons = await self.menu("Объявления")
         text, _ = await self.menu(buttons[0][0])
-        self.assertIn("≈ 41,02 ₽", text)
+        self.assertIn("≈ +41,41 ₽", text)
         self.assertNotIn("безубыточности", text)
         text, _ = await self.menu("Расчёт")
-        self.assertIn("Цена безубыточности ≈ 53,93 ₽", text)
-        self.assertIn("GGsel 80,00", text)
+        self.assertIn("Цена безубыточности ≈ 54,18 ₽", text)
+        self.assertIn("Зачисление ≈ 80,0000", text)
         self.supplier.purchase.assert_not_awaited()
 
     def test_log_bindings(self):
@@ -382,9 +443,9 @@ class GGselIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_sales_window_expands_after_gap(self):
         self.store.put("ggsel_latest", "10")
         self.gg.sales = AsyncMock(side_effect=[
-            {"20": ("999", None)},
-            {str(i): ("999", None) for i in range(20, 10, -1)},
-            {str(i): ("999", None) for i in range(20, 9, -1)}])
+            {"20": "999"},
+            {str(i): "999" for i in range(20, 10, -1)},
+            {str(i): "999" for i in range(20, 9, -1)}])
         await self.engine.gg_sales()
         self.assertEqual([call.args for call in self.gg.sales.await_args_list], [(1,), (10,), (100,)])
         self.assertEqual(self.store.get("ggsel_latest"), "20")
@@ -407,10 +468,13 @@ class GGselIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("503", logs.output[0])
         self.assertNotIn("token", logs.output[0])
 
-    def test_bad_rate_is_ignored(self):
-        for value in (None, 0, "NaN", "Infinity", -1, "bad"):
-            self.assertIsNone(sale_rate({"price_rub": 100, "price_usd": value}))
-            self.assertIsNone(sale_rate({"price_rub": value, "price_usd": 1}))
+    async def test_catalog_currency_pair_does_not_set_credit(self):
+        self.bind()
+        self.sale_product.update(price_rub=90, price_usd="0.01")
+        self.invoice.update(amount="90", profit="81.72", currency_type="RUB", cnt_goods="1")
+        await self.engine.gg_sales()
+        self.assertIn("Баланс ≈ $0.91", self.tg.offer.await_args.args[0])
+        self.assertFalse(self.store.db.execute("SELECT usd_rub FROM gg_invoices").fetchone()[0])
 
     async def test_auto_and_unsafe_delivery(self):
         self.bind()

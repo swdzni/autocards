@@ -44,10 +44,9 @@ class Listings:
             names = sorted(mappings.keys() & self.providers.keys())
             prices = await asyncio.gather(*(self.providers[n].quote(mappings[n], 1) for n in names),
                                           return_exceptions=True)
-            rate = self.engine.rate
-            source = "вручную" if self.engine.manual_rate else "GGsel"
+            fx = self.engine.gg_fx()
             for name, price in zip(names, prices):
-                result = (self.pricing.comparison(price, rate, source, self.engine.card_factor) if isinstance(price, Decimal)
+                result = (self.pricing.comparison(price, fx) if isinstance(price, Decimal)
                           else "Цена закупки сейчас недоступна.")
                 brief = result.splitlines()[1] if "\n" in result else result
                 self.comparisons[name] = (self.offer, mappings[name], result, brief)
@@ -130,8 +129,9 @@ class Listings:
             if self.pricing.net is not None:
                 unit = self.pricing.currency
                 lines.append(f"\nЦена {display(self.pricing.total)} {unit}   →   {display(self.pricing.net)} {unit} после комиссий")
-                if self.engine.card_factor > 1:
-                    lines.append(f"На карту ≈ {display(self.pricing.net / self.engine.card_factor)} {unit}")
+                fx = self.engine.gg_fx()
+                if fx and unit in ("₽", "USD"):
+                    lines.append(fx.balance_line(self.pricing.net, unit))
             else:
                 lines.append(self.pricing.summary())
         if self.comparisons:
@@ -558,8 +558,9 @@ class Listings:
                 return self.price_menu()
             if value == "Расчёт" and self.pricing:
                 lines = [self.description()]
-                if self.engine.card_factor > 1:
-                    lines.append("Вывод на карту · 2%")
+                fx = self.engine.gg_fx()
+                if fx:
+                    lines.append(fx.note(self.pricing.currency))
                 for name, (_, _, result, _) in self.comparisons.items():
                     lines.append(BRANDS.get(name, name) + "\n" + result)
                 return "\n\n".join(lines), [["Обновить расчёт"], ["К объявлению", "Меню"]]

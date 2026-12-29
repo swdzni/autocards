@@ -222,12 +222,11 @@ class SupplierMenu:
         if value in ("Курс и вывод", "Курс вывода GGsel"):
             self.step = "withdrawal"
             engine = self.flow.engine
-            fee = "карта 2%" if engine.card_factor > 1 else "без комиссии"
             return (f"Курс и вывод\n\n{engine.rate_label}\n{engine.star_rate_label}\n"
-                    "Раз в час берём цены товара GGsel и курс вывода Starvell.\n\n"
-                    f"GGsel · комиссии категории и оплаты, затем {fee}.\n"
+                    "GGsel · прогноз зачисления по ЦБ на день оплаты. Вывод по текущему курсу. "
+                    "Фактические суммы можно указать в заказе.\n\n"
                     f"Starvell · вывод −{WITHDRAWAL_FEE}% от зачисления, 1 USDT ≈ 1 USD.\n\n"
-                    "Ручной курс общий для двух площадок. "
+                    "Ручной курс заменяет базовый курс ЦБ и курс Starvell. "
                     "Чтобы задать его вручную, введите число, например 83,50. Для возврата к автокурсу напишите авто.\n"
                     "Для вывода GGsel напишите карта или без комиссии.", BUTTONS)
         if self.step == "confirm_sku":

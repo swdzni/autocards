@@ -132,7 +132,7 @@ async def run(check, check_suppliers=False, check_ggsel=False, check_starvell=Fa
         with single_instance(path):
             store = Store(path)
             try:
-                engine = Engine(api, tg, store, discover(), ggsel, usd_rub)
+                engine = Engine(api, tg, store, discover(), ggsel, usd_rub, read_rate("GGSEL_COST_RUB"))
                 for name, reason in invalid.items():
                     engine.connections[name] = "не настроен · " + reason
                 engine.fulfillment = Fulfillment(engine, configured(session))

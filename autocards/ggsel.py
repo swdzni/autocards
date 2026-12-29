@@ -1,7 +1,7 @@
 """GGsel Seller API. V1 invoices and V2 buyer chats use different credentials."""
 import asyncio
 from datetime import datetime, timezone
-from decimal import Decimal, DecimalException
+from decimal import Decimal
 import hashlib
 import json
 import logging
@@ -52,21 +52,6 @@ def selected_variants(key, options):
             return None
         selected.extend(active[vid] for vid in ids)
     return selected if len(selected) == len(pairs) else None
-
-
-def sale_rate(product):
-    """Approximate RUB per USD from two prices of the same sale."""
-    if not isinstance(product, dict):
-        return None
-    try:
-        rub = Decimal(str(product.get("price_rub")))
-        usd = Decimal(str(product.get("price_usd")))
-        if not (rub.is_finite() and usd.is_finite() and rub > 0 and usd > 0):
-            return None
-        rate = rub / usd
-        return rate if rate.is_finite() and rate > 0 else None
-    except DecimalException:
-        return None
 
 
 def parse_order(content, invoice, seller):
@@ -230,12 +215,12 @@ class GGsel:
             invoice = number(sale.get("invoice_id"))
             if since and sale.get("date") and timestamp(sale["date"]) < since:
                 # Keep the head as the starting cursor even when every sale predates startup.
-                invoices.setdefault(invoice, (None, None))
+                invoices.setdefault(invoice, None)
                 continue
             product = sale.get("product") or {}
-            previous_id, rate = invoices.get(invoice, (None, None))
+            previous_id = invoices.get(invoice)
             product_id = number(product["id"]) if product.get("id") else previous_id
-            invoices[invoice] = (product_id, rate or sale_rate(product))
+            invoices[invoice] = product_id
         return invoices
 
     async def order(self, oid):

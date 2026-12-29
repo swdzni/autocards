@@ -164,6 +164,7 @@ class Admin:
             text, buttons = self.suppliers.instruction_view()
             return "Сохранено\n\n" + text, buttons
         if self.step == "orders":
+            await self.history.prepare(value)
             result = self.history.handle(value)
             if result:
                 oid = self.history.actions.get(value)

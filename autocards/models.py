@@ -74,9 +74,8 @@ class Order:
     currency: str = "RUB"
     credited: Decimal | None = None
     gross: Decimal | None = None
-    estimated_usd: Decimal | None = None
 
-    def payment_summary(self):
+    def payment_summary(self, fx=None):
         if self.platform != "GGsel":
             line = "К получению до вывода: " + self.values()["proceeds"]
             if self.revenue is not None:
@@ -90,8 +89,8 @@ class Order:
                 lines.append(f"Удержано {self.gross - self.credited:.2f} {unit}".replace(".", ","))
         result = " · ".join(lines)
         result += ("\n" if lines else "") + "После комиссий: " + self.values()["proceeds"]
-        if self.estimated_usd is not None:
-            result += f" ≈ ${self.estimated_usd:.2f}"
+        if self.credited is not None and fx and self.currency in ("RUB", "USD"):
+            result += "\n" + fx.balance_line(self.credited, self.currency)
         return result
 
     @property

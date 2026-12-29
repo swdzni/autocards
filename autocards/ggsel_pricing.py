@@ -1,6 +1,6 @@
-"""Read-only estimates for a single GGsel offer and its selected variants."""
+"""GGsel conversion, order profits and listing estimates."""
 from dataclasses import dataclass
-from decimal import Decimal, DecimalException, ROUND_HALF_UP, ROUND_CEILING
+from decimal import Decimal, DecimalException, ROUND_HALF_UP
 
 
 def amount(value):
@@ -60,6 +60,69 @@ def fee_percentages(category):
 
 
 @dataclass(frozen=True)
+class Conversion:
+    """RUB per dollar for credit, withdrawal and supplier funding respectively."""
+    credit: Decimal
+    withdrawal: Decimal
+    purchase: Decimal
+    factor: Decimal
+    source: str
+
+    def dollars(self, revenue, currency):
+        return revenue if currency == "USD" else money(revenue / self.credit)
+
+    def payout(self, revenue, currency):
+        return money(self.dollars(revenue, currency) * self.withdrawal / self.factor)
+
+    def balance_line(self, revenue, currency):
+        account = self.dollars(revenue, currency)
+        method = "на карту" if self.factor > 1 else "к выводу"
+        return f"Баланс ≈ ${account:.2f} · {method} ≈ {display(self.payout(revenue, currency))} ₽"
+
+    def note(self, currency="RUB"):
+        rates = []
+        if currency != "USD":
+            rates.append(f"Зачисление ≈ {self.credit:.4f} ₽/$".replace(".", ",") + f" ({self.source})")
+        rates.append(f"Вывод ≈ {self.withdrawal:.4f} ₽/$".replace(".", ",") + (" · карта 2%" if self.factor > 1 else ""))
+        if self.purchase != self.withdrawal:
+            rates.append(f"Закупка по {self.purchase:.4f} ₽/$".replace(".", ","))
+        return "\n".join(rates)
+
+    def profit(self, revenue, currency, cost):
+        net = self.payout(revenue, currency)
+        profit = net - cost * self.purchase
+        margin = f"  ·  {profit / net:.1%}" if net else ""
+        return (f"≈ {profit:+.2f} ₽" + margin).replace(".", ",")
+
+    def target(self, cost, fees, margin, currency, step):
+        # A rounded-up USD preview must not be the only reason the quote meets the margin.
+        retained = 1 - sum(fees) / Decimal(100)
+        share = 1 - margin / Decimal(100)
+        if not (cost > 0 and 0 < retained <= 1 and 0 < share <= 1 and step > 0):
+            raise ValueError("Проверьте закупку, маржу и комиссии")
+
+        def enough(steps):
+            revenue = steps * step * retained
+            dollars = revenue if currency == "USD" else revenue / self.credit
+            exact = dollars * self.withdrawal / self.factor
+            rounded = self.payout(money(revenue), currency)
+            return min(exact, rounded) * share >= cost * self.purchase
+
+        low, high = 0, 1
+        while not enough(high):
+            high *= 2
+            if high > 10 ** 17:
+                raise ValueError("Цена выходит за допустимые пределы")
+        while high - low > 1:
+            mid = (low + high) // 2
+            if enough(mid):
+                high = mid
+            else:
+                low = mid
+        return high * step
+
+
+@dataclass(frozen=True)
 class ListingPrice:
     currency: str
     base: Decimal | None
@@ -92,26 +155,16 @@ class ListingPrice:
             return None
         return money(self.total * (100 - sum(self.fees)) / 100)
 
-    def comparison(self, cost_usd, rate, source, factor=Decimal(1)):
-        """One unit, using the same category fees and selected modifiers as the offer."""
+    def comparison(self, cost_usd, fx):
         if self.net is None or self.currency not in ("₽", "USD"):
             return "Для расчёта прибыли не хватает данных GGsel."
-        cost = cost_usd
-        if self.currency == "₽":
-            if not rate:
-                return "Для расчёта прибыли нужен курс USD/RUB."
-            cost *= rate
-        net = self.net / factor
-        profit = net - cost
-        threshold = (cost * factor * 100 / (100 - sum(self.fees))).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
-        lines = [f"Закупка ${cost_usd:f}"]
-        if self.currency == "₽":
-            lines[0] += f" ≈ {display(cost)} ₽ · {source} {display(rate)} ₽/$"
-        lines.append(f"Прибыль ≈ {display(profit)} {self.currency}")
-        if self.net:
-            lines[-1] += f" · маржа {profit / net:.1%}"
-        lines.append(f"Цена безубыточности ≈ {display(threshold)} {self.currency}")
-        return "\n".join(lines)
+        if fx is None:
+            return "Для расчёта прибыли нужен курс ЦБ."
+        threshold = fx.target(cost_usd, self.fees, Decimal(0), self.currency, Decimal("0.01"))
+        return "\n".join([f"Закупка ${cost_usd:f} ≈ {display(cost_usd * fx.purchase)} ₽",
+                          "Прибыль " + fx.profit(self.net, self.currency, cost_usd),
+                          fx.balance_line(self.net, self.currency),
+                          f"Цена безубыточности ≈ {display(threshold)} {self.currency}"])
 
     def summary(self):
         lines = []

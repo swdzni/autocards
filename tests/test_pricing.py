@@ -158,7 +158,7 @@ class Pricing(unittest.IsolatedAsyncioTestCase):
         self.supplier.quote.return_value = Decimal("0.599")
         plan = await self.pricer.plan(self.key, Decimal(40))
         self.assertEqual(plan.target, 93)
-        self.assertIn("33,33 ₽", plan.summary())
+        self.assertIn("+33,11 ₽", plan.summary())
         self.store.put("card_fee", 0)
         with self.assertRaises(ContractError):
             self.pricer.configure(plan, Decimal(40), 900)

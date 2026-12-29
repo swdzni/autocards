@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .api import ApiError
 from .ggsel import number, selected_variants, variant_key
-from .ggsel_pricing import ListingPrice, display, modifier, money
+from .ggsel_pricing import Conversion, ListingPrice, display, modifier, money
 from .models import ContractError, marketplace
 from .plugins.suppliers.base import SupplierError
 from .starvell_pricing import (GIFT_CARD_FEE, WITHDRAWAL_FEE, gift_card, payout_summary,
@@ -27,7 +27,7 @@ class Plan:
     supplier: str
     cost: Decimal
     rate: Decimal
-    factor: Decimal
+    fx: Conversion | None
     scale: int
     options: list
     mappings: dict
@@ -43,17 +43,12 @@ class Plan:
                 lines.append("\n" + star_buyer_summary(self.target, self.buyer_fee, compact=True))
             return "\n".join(lines)
         unit = self.price.currency
-        net = money(self.target * (100 - sum(self.price.fees)) / 100) / self.factor
-        profit = net - self.cost * self.rate
-        share = format(profit / net, ".1%").replace(".", ",")
-        heading = f"{display(self.price.total)} → {display(self.target)} {unit}"
-        lines = [heading,
+        net = money(self.target * (100 - sum(self.price.fees)) / 100)
+        lines = [f"{display(self.price.total)} → {display(self.target)} {unit}",
                  f"{self.supplier} · ${self.cost:f}",
-                 f"Прибыль ≈ {display(profit)} {unit} · {share}"]
-        if unit == "₽":
-            lines.append(f"Курс {display(self.rate)} ₽/$")
-        if self.factor > 1:
-            lines.append("Учтён вывод на карту 2%")
+                 self.fx.balance_line(net, unit),
+                 "Прибыль и маржа " + self.fx.profit(net, unit, self.cost),
+                 self.fx.note(unit)]
         if (self.options and selected_variants(self.key, self.options)[0]["is_default"]
                 and len(self.options[0]["variants"]) > 1 and self.target != self.price.base):
             lines.append("Доплаты соседних номиналов будут пересчитаны для сохранения их цен.")
@@ -216,7 +211,7 @@ class Repricer:
                 and plan.mappings == self.engine.fulfillment.mappings(plan.key)
                 and plan.policy == self.store.get("default_supplier")
                 and (plan.price.currency != "₽" or plan.rate == self.engine.rate_for(marketplace(plan.key)))
-                and (marketplace(plan.key) != "GGsel" or plan.factor == self.engine.card_factor))
+                and (marketplace(plan.key) != "GGsel" or plan.fx == self.engine.gg_fx()))
 
     async def snapshot(self, key, scale=1):
         platform = marketplace(key)
@@ -263,13 +258,19 @@ class Repricer:
         rate = self.engine.rate_for(marketplace(key)) if price.currency == "₽" else Decimal(1)
         if not rate:
             raise ContractError("Нет свежего курса. Укажите его в настройках выдачи.")
+        fx = self.engine.gg_fx() if marketplace(key) == "GGsel" else None
+        if marketplace(key) == "GGsel" and not fx:
+            raise ContractError("Нет свежего курса ЦБ")
         policy = self.store.get("default_supplier")
         cost, supplier = await self.best_quote(mappings, policy)
-        factor = self.engine.card_factor if marketplace(key) == "GGsel" else Decimal(1)
-        target = target_price(cost, rate, factor, price.fees, margin, price.currency)
-        if marketplace(key) == "Starvell" and target > 200000:
-            raise ContractError("Цена превышает лимит Starvell 200 000 ₽")
-        plan = Plan(key, price, target, supplier, cost, rate, factor, scale, options, mappings, policy,
+        if fx:
+            step = Decimal("1") if price.currency == "₽" else Decimal("0.01")
+            target = fx.target(cost, price.fees, margin, price.currency, step)
+        else:
+            target = target_price(cost, rate, Decimal(1), price.fees, margin, price.currency)
+            if target > 200000:
+                raise ContractError("Цена превышает лимит Starvell 200 000 ₽")
+        plan = Plan(key, price, target, supplier, cost, rate, fx, scale, options, mappings, policy,
                     self.star_buyer_fee(key))
         changes(plan, flow.mappings)
         if not self.valid(plan):
@@ -381,8 +382,9 @@ class Repricer:
             for (key,) in due:
                 if self.engine.connections[marketplace(key)] != "подключён":
                     continue
-                if marketplace(key) == "Starvell" and not self.engine.rate_for("Starvell"):
-                    self.db.execute("UPDATE price_rules SET status='Ожидает курса Starvell' WHERE offer=?", (key,))
+                if not self.engine.rate_for(marketplace(key)):
+                    waiting = "Ожидает курса " + ("ЦБ" if marketplace(key) == "GGsel" else "Starvell")
+                    self.db.execute("UPDATE price_rules SET status=? WHERE offer=? AND status<>?", (waiting, key, waiting))
                     continue
                 await self.engine.isolated("Автоцена", self.tick(key))
             try:

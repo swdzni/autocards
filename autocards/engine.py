@@ -7,8 +7,7 @@ import time
 
 from .api import ApiError
 from .ggsel import number
-from .ggsel_pricing import money
-from .rates import cached_usd, cached_star
+from .rates import cached_usd, cached_star, conversion
 from .pricing import Repricer
 from .plugins.suppliers.base import SupplierError
 from .models import ContractError, Order, identifier, instant, marketplace
@@ -46,10 +45,11 @@ class OrderWorker:
 
 
 class Engine:
-    def __init__(self, api, telegram, store, plugins, ggsel=None, usd_rub=None):
+    def __init__(self, api, telegram, store, plugins, ggsel=None, usd_rub=None, gg_cost_rate=None):
         self.api = api
         self.ggsel = ggsel
         self.usd_rub = usd_rub
+        self.gg_cost_rate = gg_cost_rate
         self.connections = {
             "Starvell": "подключение" if api else "не настроен · заполните STARVELL_API_KEY",
             "GGsel": "подключение" if ggsel else "не настроен · заполните GGSEL_SELLER_ID и GGSEL_API_KEY",
@@ -81,12 +81,13 @@ class Engine:
     def rate(self):
         return self.manual_rate or cached_usd(self.store)
 
+    def gg_fx(self, paid=None):
+        return conversion(self, paid)
+
     @property
     def rate_label(self):
-        if not self.rate:
-            return "Курс недоступен"
-        source = "вручную" if self.manual_rate else "GGsel"
-        return f"{self.rate:.2f} ₽/$ · {source}".replace(".", ",")
+        fx = self.gg_fx()
+        return "GGsel · " + (fx.note() if fx else "нет курса ЦБ")
 
     def rate_for(self, platform):
         if platform == "Starvell":
@@ -192,10 +193,6 @@ class Engine:
     async def details(self, oid):
         if marketplace(oid) == "GGsel":
             order = await self.ggsel.order(oid)
-            if order.currency == "RUB" and order.credited is not None:
-                saved = self.store.db.execute("SELECT usd_rub FROM gg_invoices WHERE invoice=?", (order.short,)).fetchone()
-                if saved and saved[0]:
-                    order = replace(order, estimated_usd=money(order.credited / Decimal(saved[0])))
             listing = self.store.db.execute("SELECT title,category FROM gg_listings WHERE offer=?", (order.offer,)).fetchone()
             if listing:
                 return replace(order, product=listing[0], group=listing[1])
@@ -212,7 +209,7 @@ class Engine:
             logging.info("Заказ %s · найдена привязка %s", order.id, order.offer)
         notice = order.platform + " · " + order.render(
             "Заказ #{order}\nПокупатель: {buyer}\nГруппа: {group}\nТовар: {product}", 3800)
-        notice += "\n" + order.payment_summary()
+        notice += "\n" + order.payment_summary(self.gg_fx(order.paid) if order.platform == "GGsel" else None)
         if order.platform == "GGsel" and not order.quantity:
             notice += "\nGGsel не указал целое количество. Проверьте заказ вручную."
         if self.fulfillment:
@@ -325,16 +322,16 @@ class Engine:
             self.store.put("ggsel_latest", "0")
             return 0
         pending = []
-        for invoice, (product, rate) in invoices.items():
+        for invoice, product in invoices.items():
             if invoice == last:
                 break
             if product in products:
-                pending.append((invoice, product, str(rate) if rate else None))
+                pending.append((invoice, product))
         # Persist only potentially bound orders, atomically with the feed cursor.
         with self.store.db as db:
             db.execute("BEGIN")
-            db.executemany("""INSERT OR IGNORE INTO gg_invoices(invoice,product,usd_rub,tracked)
-                              VALUES(?,?,?,1)""", pending)
+            db.executemany("""INSERT OR IGNORE INTO gg_invoices(invoice,product,tracked)
+                              VALUES(?,?,1)""", pending)
             self.store.put("ggsel_latest", next(iter(invoices)))
         return len(pending)
 
@@ -349,7 +346,8 @@ class Engine:
             return None
         links = tuple(self.store.db.execute("SELECT provider,sku FROM supplier_items WHERE offer=? ORDER BY provider", (offer,)))
         modules = tuple(self.store.db.execute("SELECT plugin FROM bindings WHERE offer=? ORDER BY plugin", (offer,)))
-        return row, links, modules, self.rate_for(marketplace(oid)), self.card_factor, self.store.get("supplier_mode"), self.store.get("default_supplier")
+        rate = self.gg_fx() if marketplace(oid) == "GGsel" else self.rate_for("Starvell")
+        return row, links, modules, rate, self.card_factor, self.store.get("supplier_mode"), self.store.get("default_supplier")
 
     async def gg_sales(self):
         db = self.store.db
